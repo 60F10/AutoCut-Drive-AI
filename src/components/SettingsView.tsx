@@ -143,6 +143,9 @@ export function SettingsView({
   const [brollAmbientAudioEnabled, setBrollAmbientAudioEnabled] = useState(
     settings.brollAmbientAudioEnabled
   );
+  const [transcriptionVocabulary, setTranscriptionVocabulary] = useState(
+    settings.transcriptionVocabulary || ''
+  );
   const [savedBanner, setSavedBanner] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [logStats, setLogStats] = useState<DebugLogStats>(() => getDebugLogStats());
@@ -178,6 +181,7 @@ export function SettingsView({
     setBrollDensity(settings.brollDensity);
     setBrollSmoothPanEnabled(settings.brollSmoothPanEnabled);
     setBrollAmbientAudioEnabled(settings.brollAmbientAudioEnabled);
+    setTranscriptionVocabulary(settings.transcriptionVocabulary || '');
   }, [settings]);
 
   const parsedFolderId = extractDriveFolderId(folderInput);
@@ -217,6 +221,7 @@ export function SettingsView({
       brollSmoothPanEnabled,
       brollAmbientAudioEnabled,
       defaultSubtitleStyleId: settings.defaultSubtitleStyleId,
+      transcriptionVocabulary: transcriptionVocabulary.trim(),
     });
     setFolderInput(parsedFolderId);
     setModel(cleanedModel);
@@ -500,6 +505,27 @@ export function SettingsView({
                 </button>
               );
             })}
+          </div>
+
+          <div className="pt-2 border-t border-[#00f0ff]/15 space-y-1.5">
+            <label
+              htmlFor="settings-transcription-vocabulary"
+              className="block text-xs font-medium text-[#EEF5FF]"
+            >
+              Vocabulario para la transcripción
+            </label>
+            <input
+              id="settings-transcription-vocabulary"
+              data-testid="settings-transcription-vocabulary"
+              type="text"
+              value={transcriptionVocabulary}
+              onChange={(e) => setTranscriptionVocabulary(e.target.value)}
+              placeholder="Carla, Ñañi, Isa, El Batán, Palenzuela"
+              className="h-10 w-full rounded-md border border-[#00f0ff]/25 bg-[#05060a] px-3 text-xs text-[#EEF5FF] placeholder:text-[#5F738E] focus:border-[#00f0ff] focus:outline-none"
+            />
+            <p className="text-[11px] text-[#8EA2BD] leading-relaxed">
+              Nombres propios, apodos o lugares separados por comas. Whisper los usa como contexto y palabras clave para transcribirlos bien.
+            </p>
           </div>
         </div>
 

@@ -11,6 +11,9 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  AnalyzeCoverageMode,
+  AnalyzeDurationMode,
+  AnalyzeDurationPresetChoice,
   EditStylePreset,
   ExportQuality,
   QueueItem,
@@ -23,6 +26,7 @@ import {
   formatBytes,
   getBaseName,
   isMobileViewportOrUserAgent,
+  resolveAnalyzeDurationChoice,
 } from '../utils/videoPipeline';
 import { EditStyleControls } from './EditStyleControls';
 
@@ -48,7 +52,12 @@ interface MultiClipComposerModalProps {
     orderedIds: string[],
     projectName: string,
     stylePreset: EditStylePreset,
-    customInstruction: string
+    customInstruction: string,
+    storyOptions?: {
+      durationMode: AnalyzeDurationMode;
+      coverageMode: AnalyzeCoverageMode;
+      targetDurationSec: number;
+    }
   ) => void;
   cloudRenderConfigured: boolean;
   resolvedTarget: RenderJobTarget;
@@ -78,12 +87,16 @@ export function MultiClipComposerModal({
   const [orderedIds, setOrderedIds] = useState<string[]>([]);
   const [projectName, setProjectName] = useState('');
   const [confirmMobile1080p, setConfirmMobile1080p] = useState(false);
+  const [durationChoice, setDurationChoice] = useState<AnalyzeDurationPresetChoice>('unlimited');
+  const [coverageMode, setCoverageMode] = useState<AnalyzeCoverageMode>('todo');
 
   useEffect(() => {
     if (open) {
       setOrderedIds(selectedItems.map((i) => i.id));
       setProjectName('');
       setConfirmMobile1080p(false);
+      setDurationChoice('unlimited');
+      setCoverageMode('todo');
     }
   }, [open, selectedItems]);
 
@@ -126,11 +139,17 @@ export function MultiClipComposerModal({
   const launchCloudAnalyze = () => {
     if (orderedClips.length < 2) return;
     setConfirmMobile1080p(false);
+    const resolvedDuration = resolveAnalyzeDurationChoice(durationChoice, stylePreset);
     onStartCloudAnalyze(
       orderedClips.map((c) => c.id),
       projectName.trim(),
       stylePreset,
-      customInstruction.trim()
+      customInstruction.trim(),
+      {
+        durationMode: resolvedDuration.durationMode,
+        coverageMode,
+        targetDurationSec: resolvedDuration.targetDurationSec,
+      }
     );
   };
 
@@ -238,12 +257,16 @@ export function MultiClipComposerModal({
             </p>
           </div>
 
-          {/* Style Preset, TikTok Options, Quick Instruction & 720p/1080p Quality */}
+          {/* Style Preset, TikTok Options, Duration/Coverage, Quick Instruction & 720p/1080p Quality */}
           <EditStyleControls
             stylePreset={stylePreset}
             onChangeStylePreset={onChangeStylePreset}
             customInstruction={customInstruction}
             onChangeCustomInstruction={onChangeCustomInstruction}
+            durationChoice={durationChoice}
+            onChangeDurationChoice={setDurationChoice}
+            coverageMode={coverageMode}
+            onChangeCoverageMode={setCoverageMode}
             tiktokOptions={tiktokOptions}
             onChangeTikTokOptions={onChangeTikTokOptions}
             exportQuality={exportQuality}

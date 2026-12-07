@@ -8,6 +8,8 @@ import {
   type SetStateAction,
 } from 'react';
 import type {
+  AnalyzeCoverageMode,
+  AnalyzeDurationMode,
   AnalyzeJobManifest,
   AnalyzeJobSourceFile,
   AnalyzeJobSyncEntry,
@@ -85,6 +87,7 @@ interface UsePcRenderJobsParams {
   brollDensity: BrollDensity;
   brollSmoothPanEnabled: boolean;
   brollAmbientAudioEnabled: boolean;
+  transcriptionVocabulary?: string;
   itemsRef: MutableRefObject<QueueItem[]>;
   setItems: Dispatch<SetStateAction<QueueItem[]>>;
   updateQueueItem: (id: string, patch: Partial<QueueItem>) => void;
@@ -95,6 +98,12 @@ interface UsePcRenderJobsParams {
   onReconnectDrive?: () => Promise<string | null>;
   clearAuthSession: () => void;
   onError: (error: string | AppErrorBanner | null) => void;
+}
+
+export interface AnalyzeStoryOptionsOverride {
+  durationMode?: AnalyzeDurationMode;
+  coverageMode?: AnalyzeCoverageMode;
+  targetDurationSec?: number;
 }
 
 export interface LastSentPcJobInfo {
@@ -139,6 +148,7 @@ export function usePcRenderJobs({
   brollDensity,
   brollSmoothPanEnabled,
   brollAmbientAudioEnabled,
+  transcriptionVocabulary = '',
   itemsRef,
   setItems,
   updateQueueItem,
@@ -661,6 +671,9 @@ export function usePcRenderJobs({
                   analyzeJobStage: 'revision',
                   analyzeJobProgress: 100,
                   analyzeJobError: undefined,
+                  analyzeDurationMode: manifest.options?.durationMode,
+                  analyzeCoverageMode: manifest.options?.coverageMode,
+                  analyzeTargetDurationSec: manifest.options?.targetDurationSec,
                   cloudWorkflowRunUrl: undefined,
                 });
                 newlyReadyStudioItemId = matchingItem.id;
@@ -707,6 +720,9 @@ export function usePcRenderJobs({
                   analyzeJobStatus: 'analyzed',
                   analyzeJobStage: 'revision',
                   analyzeJobProgress: 100,
+                  analyzeDurationMode: manifest.options?.durationMode,
+                  analyzeCoverageMode: manifest.options?.coverageMode,
+                  analyzeTargetDurationSec: manifest.options?.targetDurationSec,
                   lastUpdated: Date.now(),
                 };
 
@@ -828,6 +844,9 @@ export function usePcRenderJobs({
       sourceFiles: AnalyzeJobSourceFile[];
       preset: EditStylePreset;
       instruction?: string;
+      durationMode?: AnalyzeDurationMode;
+      coverageMode?: AnalyzeCoverageMode;
+      targetDurationSec?: number;
       projectName?: string;
       isMultiClip: boolean;
       target: RenderJobTarget;
@@ -840,6 +859,10 @@ export function usePcRenderJobs({
         whisperModel,
         stylePreset: params.preset,
         customInstruction: params.instruction,
+        durationMode: params.durationMode,
+        coverageMode: params.coverageMode,
+        targetDurationSec: params.targetDurationSec,
+        transcriptionVocabulary,
         tiktokOptions,
         voiceoverBrollEnabled,
         brollDensity,
@@ -858,6 +881,8 @@ export function usePcRenderJobs({
         modelo: manifest.options.model,
         whisper: manifest.options.whisperModel,
         estilo: manifest.options.stylePreset,
+        duracionModo: manifest.options.durationMode,
+        cobertura: manifest.options.coverageMode,
       });
 
       const uploaded = await uploadAnalyzeJobManifest(folderId.trim(), manifest, params.token);
@@ -888,6 +913,9 @@ export function usePcRenderJobs({
           analyzeJobStage: 'descarga',
           analyzeJobProgress: 0,
           analyzeJobError: undefined,
+          analyzeDurationMode: manifest.options.durationMode,
+          analyzeCoverageMode: manifest.options.coverageMode,
+          analyzeTargetDurationSec: manifest.options.targetDurationSec,
           cloudWorkflowRunUrl: undefined,
           stageDetail: 'En cola PC (análisis)...',
         });
@@ -906,6 +934,9 @@ export function usePcRenderJobs({
         analyzeJobStage: 'descarga',
         analyzeJobProgress: 0,
         analyzeJobError: undefined,
+        analyzeDurationMode: manifest.options.durationMode,
+        analyzeCoverageMode: manifest.options.coverageMode,
+        analyzeTargetDurationSec: manifest.options.targetDurationSec,
         stageDetail: 'Nube: Enviando señal de análisis a GitHub Actions...',
       });
 
@@ -949,6 +980,7 @@ export function usePcRenderJobs({
       folderId,
       geminiModel,
       whisperModel,
+      transcriptionVocabulary,
       tiktokOptions,
       voiceoverBrollEnabled,
       brollDensity,
@@ -960,7 +992,10 @@ export function usePcRenderJobs({
   );
 
   const sendItemToCloudAnalyze = useCallback(
-    async (itemId: string): Promise<AnalyzeJobManifest | null> => {
+    async (
+      itemId: string,
+      storyOptions?: AnalyzeStoryOptionsOverride
+    ): Promise<AnalyzeJobManifest | null> => {
       const target = resolveProcessTarget({ processEngine, pcOnline: isPcOnline });
       logInfo(target === 'pc' ? 'PC' : 'Nube', 'Decisión de enrutado de análisis', {
         motor: processEngine,
@@ -1049,6 +1084,9 @@ export function usePcRenderJobs({
           sourceFiles: resolvedSourceFiles,
           preset: item.stylePreset || stylePreset,
           instruction: item.customInstruction ?? customInstruction,
+          durationMode: storyOptions?.durationMode ?? item.analyzeDurationMode,
+          coverageMode: storyOptions?.coverageMode ?? item.analyzeCoverageMode,
+          targetDurationSec: storyOptions?.targetDurationSec ?? item.analyzeTargetDurationSec,
           projectName: item.projectName,
           isMultiClip: isMulti,
           target,
@@ -1108,7 +1146,8 @@ export function usePcRenderJobs({
       orderedIds: string[],
       projectName: string,
       chosenPreset: EditStylePreset,
-      chosenInstruction: string
+      chosenInstruction: string,
+      storyOptions?: AnalyzeStoryOptionsOverride
     ): Promise<AnalyzeJobManifest | null> => {
       const target = resolveProcessTarget({ processEngine, pcOnline: isPcOnline });
       logInfo(target === 'pc' ? 'PC' : 'Nube', 'Decisión de enrutado de análisis Multi-Clip', {
@@ -1227,6 +1266,9 @@ export function usePcRenderJobs({
           sourceFiles: resolvedSourceFiles,
           preset: chosenPreset,
           instruction: chosenInstruction.trim(),
+          durationMode: storyOptions?.durationMode ?? 'libre',
+          coverageMode: storyOptions?.coverageMode ?? 'todo',
+          targetDurationSec: storyOptions?.targetDurationSec,
           projectName: projectName.trim() || undefined,
           isMultiClip: true,
           target,
@@ -1282,7 +1324,11 @@ export function usePcRenderJobs({
   );
 
   const redoCloudStory = useCallback(
-    async (itemId: string, newInstruction: string): Promise<AnalyzeJobManifest | null> => {
+    async (
+      itemId: string,
+      newInstruction: string,
+      storyOptions?: AnalyzeStoryOptionsOverride
+    ): Promise<AnalyzeJobManifest | null> => {
       const target = resolveProcessTarget({ processEngine, pcOnline: isPcOnline });
       logInfo(target === 'pc' ? 'PC' : 'Nube', 'Decisión de enrutado para rehacer historia', {
         motor: processEngine,
@@ -1341,9 +1387,18 @@ export function usePcRenderJobs({
 
         const resolvedSourceFiles = await ensureSourceFilesInDrive(clipCandidates, token);
         const trimmedInstruction = newInstruction.trim();
+        const nextDurationMode =
+          storyOptions?.durationMode ?? item.analyzeDurationMode ?? (isMulti ? 'libre' : 'objetivo');
+        const nextCoverageMode =
+          storyOptions?.coverageMode ?? item.analyzeCoverageMode ?? (isMulti ? 'todo' : 'principal');
+        const nextTargetDurationSec =
+          storyOptions?.targetDurationSec ?? item.analyzeTargetDurationSec;
 
         updateQueueItem(itemId, {
           customInstruction: trimmedInstruction || undefined,
+          analyzeDurationMode: nextDurationMode,
+          analyzeCoverageMode: nextCoverageMode,
+          analyzeTargetDurationSec: nextTargetDurationSec,
           stage: 'analyzing',
           progress: 5,
           stageDetail:
@@ -1357,6 +1412,9 @@ export function usePcRenderJobs({
           sourceFiles: resolvedSourceFiles,
           preset: item.stylePreset || stylePreset,
           instruction: trimmedInstruction,
+          durationMode: nextDurationMode,
+          coverageMode: nextCoverageMode,
+          targetDurationSec: nextTargetDurationSec,
           projectName: item.projectName,
           isMultiClip: isMulti,
           target,

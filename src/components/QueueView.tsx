@@ -23,6 +23,8 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  AnalyzeCoverageMode,
+  AnalyzeDurationPresetChoice,
   AnalyticsRecord,
   DriveFileMeta,
   EditStylePreset,
@@ -60,6 +62,10 @@ interface QueueViewProps {
   onChangeStylePreset: (preset: EditStylePreset) => void;
   customInstruction: string;
   onChangeCustomInstruction: (value: string) => void;
+  analyzeDurationChoice: AnalyzeDurationPresetChoice;
+  onChangeAnalyzeDurationChoice: (choice: AnalyzeDurationPresetChoice) => void;
+  analyzeCoverageMode: AnalyzeCoverageMode;
+  onChangeAnalyzeCoverageMode: (mode: AnalyzeCoverageMode) => void;
   tiktokOptions: TikTokEditOptions;
   onChangeTikTokOptions: (patch: Partial<TikTokEditOptions>) => void;
   exportQuality: ExportQuality;
@@ -154,6 +160,10 @@ export function QueueView({
   onChangeStylePreset,
   customInstruction,
   onChangeCustomInstruction,
+  analyzeDurationChoice,
+  onChangeAnalyzeDurationChoice,
+  analyzeCoverageMode,
+  onChangeAnalyzeCoverageMode,
   tiktokOptions,
   onChangeTikTokOptions,
   exportQuality,
@@ -368,12 +378,16 @@ export function QueueView({
         </div>
       </section>
 
-      {/* Style Presets, TikTok Options, Quick Gemini Instruction & Quick Quality Toggle */}
+      {/* Style Presets, TikTok Options, Duration/Coverage, Quick Gemini Instruction & Quick Quality Toggle */}
       <EditStyleControls
         stylePreset={stylePreset}
         onChangeStylePreset={onChangeStylePreset}
         customInstruction={customInstruction}
         onChangeCustomInstruction={onChangeCustomInstruction}
+        durationChoice={analyzeDurationChoice}
+        onChangeDurationChoice={onChangeAnalyzeDurationChoice}
+        coverageMode={analyzeCoverageMode}
+        onChangeCoverageMode={onChangeAnalyzeCoverageMode}
         tiktokOptions={tiktokOptions}
         onChangeTikTokOptions={onChangeTikTokOptions}
         exportQuality={exportQuality}

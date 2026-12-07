@@ -130,7 +130,31 @@ def parse_args(argv=None) -> argparse.Namespace:
         default="",
         help="Optional faster-whisper compute_type (default: float16 on cuda, int8 on cpu)",
     )
+    parser.add_argument(
+        "--vocab",
+        dest="vocab",
+        default="",
+        help="Optional comma-separated vocabulary of names/places for initial_prompt and hotwords",
+    )
     return parser.parse_args(argv)
+
+
+def build_transcribe_kwargs(lang: str = "es", vocab: str = "") -> dict:
+    kwargs = {
+        "language": lang or "es",
+        "beam_size": 5,
+        "word_timestamps": True,
+        "vad_filter": True,
+        "vad_parameters": {"min_silence_duration_ms": 300},
+        "condition_on_previous_text": False,
+    }
+    cleaned_vocab = (vocab or "").strip()
+    if cleaned_vocab:
+        kwargs["initial_prompt"] = (
+            f"Conversación entre amigos en Tenerife. Nombres y lugares: {cleaned_vocab}."
+        )
+        kwargs["hotwords"] = cleaned_vocab
+    return kwargs
 
 
 def resolve_compute_type(device: str, requested_compute_type: str = "") -> str:
@@ -209,12 +233,7 @@ def main(argv=None) -> int:
 
     segments_iter, info = model.transcribe(
         args.input_path,
-        language=args.lang or "es",
-        beam_size=5,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 300},
-        condition_on_previous_text=False,
+        **build_transcribe_kwargs(args.lang, args.vocab),
     )
 
     segments_out = []

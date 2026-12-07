@@ -499,8 +499,8 @@ export async function writeWorkerHeartbeat({
   return payload;
 }
 
-async function readLocalCachedTranscript(cacheDir, driveFileId, modifiedTime) {
-  const cacheName = buildTranscriptCacheFilename(driveFileId, modifiedTime);
+async function readLocalCachedTranscript(cacheDir, driveFileId, modifiedTime, cacheOptions) {
+  const cacheName = buildTranscriptCacheFilename(driveFileId, modifiedTime, cacheOptions);
   const cachePath = path.join(cacheDir, cacheName);
   try {
     const raw = await fsp.readFile(cachePath, 'utf8');
@@ -514,8 +514,8 @@ async function readLocalCachedTranscript(cacheDir, driveFileId, modifiedTime) {
   return null;
 }
 
-async function writeLocalCachedTranscript(cacheDir, driveFileId, modifiedTime, transcriptObj) {
-  const cacheName = buildTranscriptCacheFilename(driveFileId, modifiedTime);
+async function writeLocalCachedTranscript(cacheDir, driveFileId, modifiedTime, transcriptObj, cacheOptions) {
+  const cacheName = buildTranscriptCacheFilename(driveFileId, modifiedTime, cacheOptions);
   const cachePath = path.join(cacheDir, cacheName);
   try {
     await fsp.mkdir(cacheDir, { recursive: true });
@@ -613,13 +613,21 @@ async function processAnalyzeJob({
         }
         return resolvedPaths;
       },
-      getCachedTranscript: async (driveFileId, modifiedTime) => {
-        const hit = await readLocalCachedTranscript(cacheDir, driveFileId, modifiedTime);
+      getCachedTranscript: async (driveFileId, modifiedTime, cacheOptions) => {
+        const hit = await readLocalCachedTranscript(cacheDir, driveFileId, modifiedTime, {
+          whisperModel,
+          vocab: claimedManifest.options?.transcriptionVocabulary,
+          ...(cacheOptions || {}),
+        });
         logSafe('INFO', 'transcript_cache_lookup', { jobId, cacheHit: Boolean(hit) });
         return hit;
       },
-      saveCachedTranscript: async (driveFileId, modifiedTime, transcriptObj) => {
-        await writeLocalCachedTranscript(cacheDir, driveFileId, modifiedTime, transcriptObj);
+      saveCachedTranscript: async (driveFileId, modifiedTime, transcriptObj, cacheOptions) => {
+        await writeLocalCachedTranscript(cacheDir, driveFileId, modifiedTime, transcriptObj, {
+          whisperModel,
+          vocab: claimedManifest.options?.transcriptionVocabulary,
+          ...(cacheOptions || {}),
+        });
       },
       patchManifest: (nextManifest) => writeJobManifest(jobFilePath, nextManifest),
       onLog: (level, stage, metrics) => logSafe(level, stage, metrics),

@@ -17,6 +17,7 @@ import {
   normalizeProcessEngine,
   normalizeStylePreset,
   normalizeTikTokOptions,
+  normalizeTranscriptionVocabulary,
   normalizeWhisperModel,
   sanitizeGeminiModelName,
 } from '../utils/videoPipeline';
@@ -59,6 +60,7 @@ export function createDefaultSettings(): AppSettings {
     brollSmoothPanEnabled: true,
     brollAmbientAudioEnabled: false,
     defaultSubtitleStyleId: DEFAULT_SUBTITLE_STYLE_ID,
+    transcriptionVocabulary: '',
   };
 }
 
@@ -96,6 +98,7 @@ function loadInitialSettings(): AppSettings {
         typeof parsed.defaultSubtitleStyleId === 'string' && parsed.defaultSubtitleStyleId.trim()
           ? sanitizeSubtitleStyleId(parsed.defaultSubtitleStyleId)
           : DEFAULT_SUBTITLE_STYLE_ID,
+      transcriptionVocabulary: normalizeTranscriptionVocabulary(parsed.transcriptionVocabulary),
     };
   } catch {
     return defaults;
@@ -154,6 +157,7 @@ export function useAppSettings() {
         typeof next.defaultSubtitleStyleId === 'string' && next.defaultSubtitleStyleId.trim()
           ? sanitizeSubtitleStyleId(next.defaultSubtitleStyleId)
           : DEFAULT_SUBTITLE_STYLE_ID,
+      transcriptionVocabulary: normalizeTranscriptionVocabulary(next.transcriptionVocabulary),
     };
     setSettings(sanitized);
     logInfo('UI', 'Ajustes guardados', {

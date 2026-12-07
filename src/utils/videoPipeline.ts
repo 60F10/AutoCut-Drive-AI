@@ -1,4 +1,7 @@
 import type {
+  AnalyzeCoverageMode,
+  AnalyzeDurationMode,
+  AnalyzeDurationPresetChoice,
   AnalyzeJobManifest,
   AnalyzeJobSourceFile,
   AnalyzeJobStage,
@@ -6,6 +9,7 @@ import type {
   AnalyticsRecord,
   BrollDensity,
   CloudEditPlan,
+  DiscardedClipInfo,
   DriveFileMeta,
   EditStylePreset,
   ExportQuality,
@@ -1425,6 +1429,64 @@ export function normalizeBrollDensity(raw: unknown): BrollDensity {
   return raw === 'baja' || raw === 'alta' ? raw : 'media';
 }
 
+export function normalizeAnalyzeDurationMode(
+  raw: unknown,
+  fallback: AnalyzeDurationMode = 'objetivo'
+): AnalyzeDurationMode {
+  return raw === 'libre' || raw === 'objetivo' ? raw : fallback;
+}
+
+export function normalizeAnalyzeCoverageMode(
+  raw: unknown,
+  fallback: AnalyzeCoverageMode = 'principal'
+): AnalyzeCoverageMode {
+  return raw === 'todo' || raw === 'principal' ? raw : fallback;
+}
+
+export function normalizeTranscriptionVocabulary(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .split(',')
+    .map((term) => term.trim())
+    .filter(Boolean)
+    .join(', ');
+}
+
+export function resolveAnalyzeDurationChoice(
+  choice: AnalyzeDurationPresetChoice,
+  stylePreset: EditStylePreset
+): { durationMode: AnalyzeDurationMode; targetDurationSec: number } {
+  if (choice === 'unlimited') {
+    return { durationMode: 'libre', targetDurationSec: 180 };
+  }
+  if (choice === 'long_180') {
+    return { durationMode: 'objetivo', targetDurationSec: 180 };
+  }
+  if (choice === 'medium_90') {
+    return { durationMode: 'objetivo', targetDurationSec: 90 };
+  }
+  return {
+    durationMode: 'objetivo',
+    targetDurationSec: getDefaultTargetDurationForPreset(stylePreset),
+  };
+}
+
+export function inferAnalyzeDurationChoice(
+  durationMode?: AnalyzeDurationMode,
+  targetDurationSec?: number,
+  isMultiClip?: boolean
+): AnalyzeDurationPresetChoice {
+  if (durationMode === 'libre') return 'unlimited';
+  if (durationMode === 'objetivo') {
+    if (typeof targetDurationSec === 'number' && Number.isFinite(targetDurationSec)) {
+      if (Math.abs(targetDurationSec - 180) <= 15) return 'long_180';
+      if (Math.abs(targetDurationSec - 90) <= 15) return 'medium_90';
+    }
+    return 'preset';
+  }
+  return isMultiClip ? 'unlimited' : 'preset';
+}
+
 /**
  * Builds the canonical `analyze_<jobId>.json` manifest (`kind: "analyze"`) consumed by
  * `worker/pc-worker.mjs` (`target: "pc"`) or GitHub Actions `worker/cloud-worker.mjs` (`target: "cloud"`).
@@ -1436,6 +1498,9 @@ export function buildAnalyzeJobManifest(input: {
   stylePreset: EditStylePreset;
   customInstruction?: string;
   targetDurationSec?: number;
+  durationMode?: AnalyzeDurationMode;
+  coverageMode?: AnalyzeCoverageMode;
+  transcriptionVocabulary?: string;
   tiktokOptions: TikTokEditOptions;
   voiceoverBrollEnabled?: boolean;
   brollDensity?: BrollDensity;
@@ -1452,11 +1517,24 @@ export function buildAnalyzeJobManifest(input: {
     throw new Error('Se necesita al menos un clip fuente para lanzar el análisis remoto.');
   }
 
+  const isMultiClip = Boolean(input.isMultiClip || input.sourceFiles.length > 1);
   const normalizedOpts = normalizeTikTokOptions(input.tiktokOptions);
+  const durationMode = normalizeAnalyzeDurationMode(
+    input.durationMode,
+    isMultiClip ? 'libre' : 'objetivo'
+  );
+  const coverageMode = normalizeAnalyzeCoverageMode(
+    input.coverageMode,
+    isMultiClip ? 'todo' : 'principal'
+  );
   const targetDurationSec = Math.max(
     15,
-    Math.round(Number(input.targetDurationSec) || getDefaultTargetDurationForPreset(input.stylePreset))
+    Math.min(
+      300,
+      Math.round(Number(input.targetDurationSec) || getDefaultTargetDurationForPreset(input.stylePreset))
+    )
   );
+  const cleanedVocabulary = normalizeTranscriptionVocabulary(input.transcriptionVocabulary);
   const createdAt = input.createdAt || new Date().toISOString();
   const target: import('../types').RenderJobTarget = input.target === 'pc' ? 'pc' : 'cloud';
 
@@ -1483,6 +1561,9 @@ export function buildAnalyzeJobManifest(input: {
         ? { customInstruction: input.customInstruction.trim() }
         : {}),
       targetDurationSec,
+      durationMode,
+      coverageMode,
+      ...(cleanedVocabulary ? { transcriptionVocabulary: cleanedVocabulary } : {}),
       silenceTrimEnabled: normalizedOpts.silenceTrimEnabled,
       subtitlesEnabled: normalizedOpts.subtitlesEnabled,
       voiceoverBrollEnabled: input.voiceoverBrollEnabled !== false,
@@ -1492,14 +1573,14 @@ export function buildAnalyzeJobManifest(input: {
     },
     ...(input.queueItemId ? { queueItemId: input.queueItemId } : {}),
     ...(input.projectName ? { projectName: input.projectName } : {}),
-    isMultiClip: Boolean(input.isMultiClip || input.sourceFiles.length > 1),
+    isMultiClip,
   };
 }
 
 /**
  * Converts a completed `CloudEditPlan` returned by GitHub Actions into the Studio's `GeminiEditPlan`,
  * preserving word-level timestamps, cut functions, spoken text, hook, story summary, full script,
- * B-roll overlays, and review notes.
+ * B-roll overlays, discarded clips, and review notes.
  */
 export function cloudEditPlanToGeminiEditPlan(
   plan: CloudEditPlan,
@@ -1544,6 +1625,18 @@ export function cloudEditPlanToGeminiEditPlan(
         }))
     : [];
 
+  const rawDiscarded = Array.isArray(plan.clipsDescartados)
+    ? plan.clipsDescartados
+    : Array.isArray(plan.clips_descartados)
+    ? plan.clips_descartados
+    : [];
+  const clipsDescartados: DiscardedClipInfo[] = rawDiscarded
+    .filter((d) => d && Number.isInteger(Number(d.clip_index)) && Number(d.clip_index) >= 0)
+    .map((d) => ({
+      clip_index: Number(d.clip_index),
+      motivo: String(d.motivo || 'Sin contenido aprovechable').trim(),
+    }));
+
   const targetSec = Math.round(
     Number(options?.targetDurationSec) || Number(plan.duracionTotalSec) || calculateSelectedDuration(cortes)
   );
@@ -1554,6 +1647,7 @@ export function cloudEditPlanToGeminiEditPlan(
     duracion_objetivo_seg: Math.max(5, targetSec),
     cortes,
     ...(overlays.length > 0 ? { overlays } : {}),
+    ...(clipsDescartados.length > 0 ? { clipsDescartados } : {}),
     gancho: String(plan.gancho || '').trim(),
     historia: String(plan.historia || '').trim(),
     ordenClips: Array.isArray(plan.ordenClips) ? plan.ordenClips : [],

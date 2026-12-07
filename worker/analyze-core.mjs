@@ -12,6 +12,7 @@
  * 7. Phase C (review): Coherence audit; if `coherente: false`, re-runs Phase B once with feedback
  */
 
+import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -108,10 +109,68 @@ export function normalizeWhisperDevice(raw, fallback = 'cpu') {
   return fallback;
 }
 
-export function buildTranscriptCacheFilename(driveFileId, modifiedTime = '') {
+export function normalizeDurationMode(raw, fallback = 'objetivo') {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  if (cleaned === 'libre' || cleaned === 'objetivo') {
+    return cleaned;
+  }
+  return fallback;
+}
+
+export function normalizeCoverageMode(raw, fallback = 'principal') {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  if (cleaned === 'todo' || cleaned === 'principal') {
+    return cleaned;
+  }
+  return fallback;
+}
+
+export function normalizeTranscriptionVocabulary(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .split(',')
+    .map((term) => term.trim())
+    .filter(Boolean)
+    .join(', ');
+}
+
+export function computeSuggestedMaxSec(sentencesByClip) {
+  let totalUsefulSpeechSec = 0;
+  const lists =
+    sentencesByClip instanceof Map
+      ? Array.from(sentencesByClip.values())
+      : Array.isArray(sentencesByClip)
+      ? sentencesByClip
+      : [];
+
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const sentence of list) {
+      const start = Number(sentence?.start);
+      const end = Number(sentence?.end);
+      if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+        totalUsefulSpeechSec += end - start;
+      }
+    }
+  }
+
+  return Math.round(Math.max(60, Math.min(300, totalUsefulSpeechSec * 0.35)));
+}
+
+export function buildTranscriptCacheFilename(driveFileId, modifiedTime = '', options = {}) {
   const safeId = String(driveFileId || 'unknown').replace(/[^A-Za-z0-9_-]/g, '_');
   const safeMod = String(modifiedTime || 'nomod').replace(/[^A-Za-z0-9_-]/g, '_');
-  return `transcript_${safeId}_${safeMod}.json`;
+  const normalizedVocab = normalizeTranscriptionVocabulary(options?.vocab || '');
+  if (!normalizedVocab) {
+    return `transcript_${safeId}_${safeMod}.json`;
+  }
+  const normalizedModel = String(options?.whisperModel || 'small').trim().toLowerCase() || 'small';
+  const hash8 = crypto
+    .createHash('sha256')
+    .update(`${normalizedModel}|${normalizedVocab}`)
+    .digest('hex')
+    .slice(0, 8);
+  return `transcript_${safeId}_${safeMod}_${hash8}.json`;
 }
 
 /**
@@ -437,6 +496,7 @@ export async function runWhisperTranscription({
   whisperDevice = normalizeWhisperDevice(process.env.WHISPER_DEVICE, 'cpu'),
   whisperComputeType = '',
   lang = 'es',
+  vocab = '',
   onWhisperFallbackCpu,
   onWhisperDevice,
   env,
@@ -457,6 +517,10 @@ export async function runWhisperTranscription({
   ];
   if (whisperComputeType && String(whisperComputeType).trim()) {
     args.push('--compute-type', String(whisperComputeType).trim());
+  }
+  const normalizedVocab = normalizeTranscriptionVocabulary(vocab);
+  if (normalizedVocab) {
+    args.push('--vocab', normalizedVocab);
   }
 
   const res = await runProcess(pythonBin, args, env ? { env } : {});
@@ -767,6 +831,17 @@ export const PHASE_B_SCHEMA = {
       },
     },
     guion_resultante: { type: 'STRING' },
+    clips_descartados: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          clip_index: { type: 'INTEGER' },
+          motivo: { type: 'STRING' },
+        },
+        required: ['clip_index', 'motivo'],
+      },
+    },
   },
   required: ['titulo', 'etiqueta', 'gancho', 'historia', 'segmentos', 'guion_resultante'],
 };
@@ -853,13 +928,36 @@ REGLA ESTRICTA: NO inventes frases ni IDs. Referencia únicamente IDs presentes 
 
 // ---------- Phase B: Global Cohesive Story Script ----------
 
+export const PHASE_B_MANDATORY_COVERAGE_INSTRUCTION =
+  "COBERTURA OBLIGATORIA: cada clip con frases o momentos útiles aporta al menos un segmento (frases o recurso). Cuenta el día como una crónica en orden cronológico, con un bloque por lugar o situación (salida, recogida, parada, llegada, paseo, bares, cierre). En cada bloque elige las 1-3 frases que mejor lo resumen y apóyalas con recursos visuales. Un clip solo queda fuera si no tiene frases y todos sus momentos son 'movido', 'oscuro' o 'desenfocado', o si dura menos de 2 s; en ese caso indícalo en clips_descartados con el motivo. Reparte la duración en proporción al contenido de cada clip: los cortes de contexto suman como máximo el 20 % del total.";
+
 export function buildPhaseBSystemInstruction(
   stylePreset,
   voiceoverBrollEnabled = false,
-  brollDensity = 'media'
+  brollDensity = 'media',
+  options = {}
 ) {
   const presetText = PRESET_GUIDANCE[stylePreset] || PRESET_GUIDANCE.funny_jumpcut;
   const densitySec = OVERLAY_DENSITY_WINDOWS_SEC[normalizeBrollDensity(brollDensity)] || 10;
+  const durationMode = normalizeDurationMode(options?.durationMode, 'objetivo');
+  const coverageMode = normalizeCoverageMode(options?.coverageMode, 'principal');
+  const suggestedMaxSec = Math.round(
+    Math.max(60, Math.min(300, Number(options?.suggestedMaxSec) || 120))
+  );
+  const hasCustomInstruction = Boolean(String(options?.customInstruction || '').trim());
+
+  const durationRuleText =
+    durationMode === 'libre'
+      ? `apunta a una duración libre entre 60 s y ${suggestedMaxSec} s según la riqueza del material`
+      : 'respeta la duración objetivo ±15 %';
+
+  const customDurationLine = hasCustomInstruction
+    ? ' La instrucción del usuario prevalece también sobre la duración.'
+    : '';
+
+  const coverageBlock =
+    coverageMode === 'todo' ? `\n\n${PHASE_B_MANDATORY_COVERAGE_INSTRUCTION}` : '';
+
   const brollInstruction = voiceoverBrollEnabled
     ? `\n\nREGLA DE VOZ SOBRE RECURSOS (overlays / B-roll): Mientras la persona habla a cámara, propón entradas en \`overlays[]\` cuando mencione o describa algo que aparezca en el inventario de planos recurso de cualquier clip (puedes reutilizar tramos visuales de clips que también aparezcan en el montaje normal). Requisitos estrictos de cada overlay:
 - \`anchor_frase\`: ID exacto \`C{clip}-F{nnn}\` de una frase hablada incluida en \`segmentos\`.
@@ -869,9 +967,9 @@ export function buildPhaseBSystemInstruction(
 - \`encuadreX\`: centro horizontal (0..1) del recorte 9:16 si el plano recurso es horizontal (0.5 si es vertical).`
     : '';
 
-  return `Eres editor de vídeo vertical para TikTok/Reels. Construye UNA historia con sentido a partir de todos los clips. Estructura: GANCHO (0-3 s, la frase o imagen más potente; puedes adelantar un momento posterior) → CONTEXTO (qué está pasando y adónde vamos) → DESARROLLO (lo mejor de lo que se cuenta, en orden cronológico) → CLÍMAX o momento más gracioso → REMATE/CIERRE. Reglas: usa frases completas, nunca cortes una frase a la mitad; una idea por corte; elimina repeticiones y divagaciones; los planos sin voz (\`recurso\`) duran 1-4 s y sirven de transición entre lugares; respeta la duración objetivo ±15 %; cada corte debe hacer avanzar la historia. Si la instrucción del usuario pide algo concreto, prevalece.
+  return `Eres editor de vídeo vertical para TikTok/Reels. Construye UNA historia con sentido a partir de todos los clips. Estructura: GANCHO (0-3 s, la frase o imagen más potente; puedes adelantar un momento posterior) → CONTEXTO (qué está pasando y adónde vamos) → DESARROLLO (lo mejor de lo que se cuenta, en orden cronológico) → CLÍMAX o momento más gracioso → REMATE/CIERRE. Reglas: usa frases completas, nunca cortes una frase a la mitad; una idea por corte; elimina repeticiones y divagaciones; los planos sin voz (\`recurso\`) duran 1-4 s y sirven de transición entre lugares; ${durationRuleText}; cada corte debe hacer avanzar la historia. Un ID de frase o tramo de un clip solo puede aparecer una vez en todo el guion; si el gancho adelanta un momento posterior, usa otra frase de ese momento o un recurso, nunca la misma frase que el clímax. Si la instrucción del usuario pide algo concreto, prevalece.${customDurationLine}
 
-${presetText}
+${presetText}${coverageBlock}
 
 REGLA DE IDENTIDAD: Para segmentos de tipo "frases", usa EXCLUSIVAMENTE IDs exactos (desde_frase y hasta_frase) de la lista de frases numeradas proporcionada, ambos pertenecientes al mismo clip y con hasta_frase >= desde_frase. Nunca inventes IDs. Para segmentos "recurso", indica clip_index (0-based), desde y hasta en segundos (1-4 s).${brollInstruction}`;
 }
@@ -882,6 +980,9 @@ export async function runPhaseBGlobalScript({
   stylePreset,
   customInstruction,
   targetDurationSec,
+  durationMode = 'objetivo',
+  coverageMode = 'principal',
+  suggestedMaxSec = 120,
   orderedClipIndices,
   clipLogsByIndex,
   sentencesByClip,
@@ -890,6 +991,10 @@ export async function runPhaseBGlobalScript({
   voiceoverBrollEnabled = false,
   brollDensity = 'media',
 }) {
+  const normalizedDurationMode = normalizeDurationMode(durationMode, 'objetivo');
+  const normalizedCoverageMode = normalizeCoverageMode(coverageMode, 'principal');
+  const safeSuggestedMaxSec = Math.round(Math.max(60, Math.min(300, Number(suggestedMaxSec) || 120)));
+
   const sections = orderedClipIndices.map((clipIdx, chronoPos) => {
     const log = clipLogsByIndex.get(clipIdx) || {};
     const sentences = sentencesByClip.get(clipIdx) || [];
@@ -925,7 +1030,7 @@ export async function runPhaseBGlobalScript({
         ? '\nPlanos recurso disponibles (B-roll):\n  - (Ninguno inventariado explícitamente)'
         : '';
 
-    return `=== CLIP (clip_index=${clipIdx}, orden cronológico #${chronoPos + 1}, duración ${dur.toFixed(1)}s) ===
+    return `=== CLIP C${clipIdx + 1} (clip_index=${clipIdx}, orden cronológico #${chronoPos + 1}, duración ${dur.toFixed(1)}s) ===
 Lugar: ${log.lugar || 'desconocido'}
 Resumen: ${log.resumen || 'Sin resumen'}
 Momentos visuales/habla:
@@ -937,7 +1042,7 @@ ${formatSentencesForPrompt(sentences)}`;
   });
 
   const userDirectiveBlock = customInstruction?.trim()
-    ? `\nINSTRUCCIÓN PRIORITARIA DEL USUARIO (prevalece sobre todo lo demás):\n${customInstruction.trim()}\n`
+    ? `\nINSTRUCCIÓN PRIORITARIA DEL USUARIO (prevalece sobre todo lo demás; la instrucción del usuario prevalece también sobre la duración):\n${customInstruction.trim()}\n`
     : '';
 
   const feedbackBlock = revisionFeedback
@@ -952,9 +1057,19 @@ ${formatSentencesForPrompt(sentences)}`;
     ? `\n- overlays[]: planos recurso superpuestos mientras habla una frase incluida en \`segmentos\` (anchor_frase, clip_index, start_sec, end_sec, offset_sec, motivo, encuadreX).`
     : '';
 
-  const userPrompt = `Monta el guion global definitivo para un vídeo vertical de aproximadamente ${targetDurationSec} segundos (±15 %, es decir entre ${Math.round(
-    targetDurationSec * 0.85
-  )} s y ${Math.round(targetDurationSec * 1.15)} s).
+  const discardedPromptLine =
+    normalizedCoverageMode === 'todo'
+      ? `\n- clips_descartados[]: lista de clips omitidos ({ clip_index, motivo }) solo si no tienen frases y todos sus momentos son "movido"/"oscuro"/"desenfocado", o duran menos de 2 s.`
+      : '';
+
+  const durationHeader =
+    normalizedDurationMode === 'libre'
+      ? `Monta el guion global definitivo para un vídeo vertical de entre 60 s y ${safeSuggestedMaxSec} s (modo libre: prioriza cubrir bien la historia completa).`
+      : `Monta el guion global definitivo para un vídeo vertical de aproximadamente ${targetDurationSec} segundos (±15 %, es decir entre ${Math.round(
+          targetDurationSec * 0.85
+        )} s y ${Math.round(targetDurationSec * 1.15)} s).`;
+
+  const userPrompt = `${durationHeader}
 ${userDirectiveBlock}${feedbackBlock}
 Material disponible en orden cronológico:
 
@@ -965,7 +1080,7 @@ Devuelve JSON con:
 - etiqueta: 1 sola palabra en MAYÚSCULAS sin tildes (ej. VIAJE, COCINA, VLOG, HUMOR).
 - gancho: la frase o momento gancho elegido para los primeros 0-3 s.
 - historia: resumen narrativo de 3 a 5 líneas explicando principio, nudo y final.
-- segmentos[]: lista ordenada de montaje ("frases" con desde_frase y hasta_frase exactos, o "recurso" con clip_index, desde y hasta de 1 a 4 s), cada uno con funcion y motivo.${overlaysPromptLine}
+- segmentos[]: lista ordenada de montaje ("frases" con desde_frase y hasta_frase exactos, o "recurso" con clip_index, desde y hasta de 1 a 4 s), cada uno con funcion y motivo.${overlaysPromptLine}${discardedPromptLine}
 - guion_resultante: texto completo seguido de lo que se oirá en el vídeo final.`;
 
   return callGeminiGenerateContent({
@@ -974,7 +1089,13 @@ Devuelve JSON con:
     systemInstruction: buildPhaseBSystemInstruction(
       stylePreset,
       voiceoverBrollEnabled,
-      brollDensity
+      brollDensity,
+      {
+        durationMode: normalizedDurationMode,
+        coverageMode: normalizedCoverageMode,
+        suggestedMaxSec: safeSuggestedMaxSec,
+        customInstruction,
+      }
     ),
     parts: [{ text: userPrompt }],
     responseSchema: voiceoverBrollEnabled ? PHASE_B_WITH_OVERLAYS_SCHEMA : PHASE_B_SCHEMA,
@@ -1051,30 +1172,485 @@ export function splitWordsBySilencePauses({
   return subCuts;
 }
 
+const SHORTEN_LONG_CUT_THRESHOLD_SEC = 6.0;
+const SHORTEN_MIN_CUT_DURATION_SEC = 2.5;
+
+function calcCutsTotalSec(list) {
+  return list.reduce(
+    (sum, c) => sum + Math.max(0, (Number(c?.end_sec) || 0) - (Number(c?.start_sec) || 0)),
+    0
+  );
+}
+
 /**
- * Enforces `targetDurationSec ± 15%`:
- * - If total > +15 %, removes lowest-scored `"desarrollo"` cuts first (then `"recurso"`, then `"contexto"`).
- * - If total < -15 %, records a clear Spanish note.
+ * Removes duplicate/overlapping cuts (> 50% overlap on the same clip_index).
+ * When a `'gancho'` cut overlaps a non-`'gancho'` cut (e.g., gancho reusing climax),
+ * discards the `'gancho'` duplicate and keeps the non-`'gancho'` cut.
  */
-export function enforceTargetDuration(cuts, targetDurationSec) {
-  const target = Math.max(10, Number(targetDurationSec) || 45);
-  const maxSec = target * 1.15;
-  const minSec = target * 0.85;
+export function deduplicateOverlappingCuts(cuts) {
+  const safeCuts = Array.isArray(cuts) ? cuts : [];
+  if (safeCuts.length <= 1) {
+    return { cuts: [...safeCuts], notes: [], removedCuts: [] };
+  }
+
+  const droppedIndices = new Set();
   const notes = [];
+  const removedCuts = [];
 
-  const working = [...cuts];
-  const calcTotal = (list) =>
-    list.reduce((sum, c) => sum + Math.max(0, (Number(c.end_sec) || 0) - (Number(c.start_sec) || 0)), 0);
+  for (let i = 0; i < safeCuts.length; i += 1) {
+    if (droppedIndices.has(i)) continue;
+    const a = safeCuts[i];
+    const aStart = Number(a.start_sec) || 0;
+    const aEnd = Number(a.end_sec) || 0;
+    const aDur = Math.max(0, aEnd - aStart);
+    if (aDur <= 0) continue;
 
-  const removalPriority = ['desarrollo', 'recurso', 'contexto'];
+    for (let j = i + 1; j < safeCuts.length; j += 1) {
+      if (droppedIndices.has(j)) continue;
+      const b = safeCuts[j];
+      if (a.clip_index !== b.clip_index) continue;
 
-  while (calcTotal(working) > maxSec && working.length > 1) {
+      const bStart = Number(b.start_sec) || 0;
+      const bEnd = Number(b.end_sec) || 0;
+      const bDur = Math.max(0, bEnd - bStart);
+      if (bDur <= 0) continue;
+
+      const overlapSec = Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
+      const minDur = Math.min(aDur, bDur);
+      if (minDur <= 0 || overlapSec / minDur <= 0.5) continue;
+
+      let dropIdx = j;
+      let keepIdx = i;
+      if (a.funcion === 'gancho' && b.funcion !== 'gancho') {
+        dropIdx = i;
+        keepIdx = j;
+      } else if (b.funcion === 'gancho' && a.funcion !== 'gancho') {
+        dropIdx = j;
+        keepIdx = i;
+      } else {
+        const aScore = Number(a.puntuacion_interes) || 5;
+        const bScore = Number(b.puntuacion_interes) || 5;
+        if (bScore > aScore) {
+          dropIdx = i;
+          keepIdx = j;
+        }
+      }
+
+      droppedIndices.add(dropIdx);
+      const dropped = safeCuts[dropIdx];
+      const kept = safeCuts[keepIdx];
+      const motivo = `Solapa > 50 % con ${kept.id} (${kept.funcion}) en clip C${(dropped.clip_index ?? 0) + 1}`;
+      removedCuts.push({ id: dropped.id, motivo });
+      notes.push(
+        `Se eliminó el corte duplicado ${dropped.id} (${dropped.funcion}, clip C${(dropped.clip_index ?? 0) + 1}) por solapar > 50 % con ${kept.id} (${kept.funcion}).`
+      );
+
+      if (dropIdx === i) {
+        break;
+      }
+    }
+  }
+
+  return {
+    cuts: safeCuts.filter((_, idx) => !droppedIndices.has(idx)),
+    notes,
+    removedCuts,
+  };
+}
+
+export function normalizeDiscardedClips(rawList, clipCount = Infinity) {
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set();
+  const normalized = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const clipIdx = Number(item.clip_index);
+    if (!Number.isInteger(clipIdx) || clipIdx < 0 || clipIdx >= clipCount) continue;
+    if (seen.has(clipIdx)) continue;
+    seen.add(clipIdx);
+    normalized.push({
+      clip_index: clipIdx,
+      motivo: String(item.motivo || 'Sin contenido aprovechable').trim(),
+    });
+  }
+  return normalized;
+}
+
+export function computeUncoveredClips({
+  ordenClips,
+  clipLogsByIndex,
+  sentencesByClip,
+  clipDurations = [],
+  cortes = [],
+  clipsDescartados = [],
+}) {
+  const ordered =
+    Array.isArray(ordenClips) && ordenClips.length > 0
+      ? ordenClips
+      : Array.from({ length: clipDurations.length }, (_, idx) => idx);
+
+  const coveredClipIndices = new Set(
+    (Array.isArray(cortes) ? cortes : []).map((c) => Number(c?.clip_index))
+  );
+  const discardedClipIndices = new Set(
+    (Array.isArray(clipsDescartados) ? clipsDescartados : []).map((d) => Number(d?.clip_index))
+  );
+
+  const uncovered = [];
+  for (const clipIdx of ordered) {
+    if (coveredClipIndices.has(clipIdx) || discardedClipIndices.has(clipIdx)) {
+      continue;
+    }
+
+    const dur = Number(clipDurations[clipIdx]) || 0;
+    if (dur > 0 && dur < 2.0) {
+      continue;
+    }
+
+    const sentences = sentencesByClip instanceof Map ? sentencesByClip.get(clipIdx) || [] : [];
+    const log = clipLogsByIndex instanceof Map ? clipLogsByIndex.get(clipIdx) || {} : {};
+    const momentos = Array.isArray(log.momentos) ? log.momentos : [];
+    const hasOkMoment = momentos.some((m) => String(m?.calidad || '').trim().toLowerCase() === 'ok');
+
+    if (sentences.length >= 1 || hasOkMoment) {
+      uncovered.push({
+        clipIndex: clipIdx,
+        clipLabel: `C${clipIdx + 1}`,
+        resumen: String(log.resumen || log.lugar || 'Contenido sin resumir').trim(),
+      });
+    }
+  }
+
+  return uncovered;
+}
+
+export function fillUncoveredClipsDeterministically({
+  uncoveredClips,
+  ordenClips,
+  clipLogsByIndex,
+  sentencesByClip,
+  clipDurations = [],
+  featuredScoresById = new Map(),
+  cortes = [],
+}) {
+  const missing = Array.isArray(uncoveredClips) ? uncoveredClips : [];
+  if (missing.length === 0) {
+    return { cuts: [...cortes], notes: [], addedCuts: [] };
+  }
+
+  const ordered =
+    Array.isArray(ordenClips) && ordenClips.length > 0
+      ? ordenClips
+      : Array.from({ length: clipDurations.length }, (_, idx) => idx);
+  const rankByClip = new Map(ordered.map((clipIdx, pos) => [clipIdx, pos]));
+
+  const working = [...cortes];
+  const notes = [];
+  const addedCuts = [];
+  const existingIds = new Set(working.map((c) => c.id));
+  let suffixCounter = 1;
+
+  const nextId = (clipIdx) => {
+    let candidate = `cut-cov-c${clipIdx + 1}-${suffixCounter++}`;
+    while (existingIds.has(candidate)) {
+      candidate = `cut-cov-c${clipIdx + 1}-${suffixCounter++}`;
+    }
+    existingIds.add(candidate);
+    return candidate;
+  };
+
+  for (const entry of missing) {
+    const clipIdx = entry.clipIndex;
+    const clipDur = Math.max(0, Number(clipDurations[clipIdx]) || 0);
+    const sentences = sentencesByClip instanceof Map ? sentencesByClip.get(clipIdx) || [] : [];
+    const log = clipLogsByIndex instanceof Map ? clipLogsByIndex.get(clipIdx) || {} : {};
+
+    let newCut = null;
+
+    // 1. Highest-scored featured sentence from Phase A
+    const featured = Array.isArray(log.frases_destacadas) ? [...log.frases_destacadas] : [];
+    featured.sort((a, b) => (Number(b?.puntuacion) || 0) - (Number(a?.puntuacion) || 0));
+
+    let chosenSentenceIdx = -1;
+    let chosenScore = 7;
+
+    for (const f of featured) {
+      const fId = String(f?.id_frase || '').trim();
+      const idx = sentences.findIndex((s) => s.id === fId);
+      if (idx >= 0) {
+        chosenSentenceIdx = idx;
+        chosenScore = Math.max(1, Math.min(10, Math.round(Number(f?.puntuacion) || 7)));
+        break;
+      }
+    }
+
+    // Fallback 1: first sentence in clip
+    if (chosenSentenceIdx === -1 && sentences.length > 0) {
+      chosenSentenceIdx = 0;
+      const sc = featuredScoresById.get(sentences[0].id);
+      if (Number.isFinite(sc)) chosenScore = sc;
+    }
+
+    if (chosenSentenceIdx >= 0) {
+      const sentence = sentences[chosenSentenceIdx];
+      const prevSentence = chosenSentenceIdx > 0 ? sentences[chosenSentenceIdx - 1] : null;
+      const nextSentence =
+        chosenSentenceIdx + 1 < sentences.length ? sentences[chosenSentenceIdx + 1] : null;
+      const words = Array.isArray(sentence.words) ? sentence.words : [];
+      const firstStart = words.length > 0 ? words[0].start : sentence.start;
+      const lastEnd = words.length > 0 ? words[words.length - 1].end : sentence.end;
+      const effectiveClipDur = Math.max(clipDur, lastEnd + PHRASE_POST_MARGIN_SEC);
+      const minAllowedStart = prevSentence ? prevSentence.end : 0;
+      const maxAllowedEnd = nextSentence
+        ? Math.min(effectiveClipDur, nextSentence.start)
+        : effectiveClipDur;
+
+      const startSec = round3(
+        Math.min(firstStart, Math.max(minAllowedStart, firstStart - PHRASE_PRE_MARGIN_SEC))
+      );
+      const endSec = round3(
+        Math.max(lastEnd, Math.min(maxAllowedEnd, lastEnd + PHRASE_POST_MARGIN_SEC))
+      );
+
+      if (endSec - startSec >= 0.2) {
+        newCut = {
+          id: nextId(clipIdx),
+          clip_index: clipIdx,
+          start_sec: startSec,
+          end_sec: endSec,
+          funcion: 'desarrollo',
+          motivo: 'Añadido para cubrir todos los clips',
+          texto: String(sentence.text || '').trim(),
+          words: words.map((w) => ({
+            start: round3(w.start),
+            end: round3(w.end),
+            text: w.text,
+          })),
+          puntuacion_interes: chosenScore,
+        };
+      }
+    }
+
+    // Fallback 2: 2 s visual resource from highest-energy moment
+    if (!newCut) {
+      const momentos = Array.isArray(log.momentos) ? [...log.momentos] : [];
+      const okMomentos = momentos.filter(
+        (m) => String(m?.calidad || '').trim().toLowerCase() === 'ok'
+      );
+      const pool = okMomentos.length > 0 ? okMomentos : momentos;
+      pool.sort((a, b) => (Number(b?.energia) || 0) - (Number(a?.energia) || 0));
+
+      let startSec = 0;
+      let endSec = clipDur > 0 ? Math.min(clipDur, 2.0) : 2.0;
+      if (pool.length > 0) {
+        const best = pool[0];
+        const mStart = Math.max(0, Number(best.desde) || 0);
+        const mEnd = Math.max(mStart + 0.5, Number(best.hasta) || mStart + 2.0);
+        const targetDur = Math.min(2.0, mEnd - mStart);
+        startSec = clipDur > 0 ? Math.min(Math.max(0, clipDur - 1.0), mStart) : mStart;
+        endSec =
+          clipDur > 0
+            ? Math.min(clipDur, startSec + Math.max(1.0, Math.min(2.0, targetDur)))
+            : startSec + Math.max(1.0, Math.min(2.0, targetDur));
+      }
+
+      if (endSec - startSec >= 0.5) {
+        newCut = {
+          id: nextId(clipIdx),
+          clip_index: clipIdx,
+          start_sec: round3(startSec),
+          end_sec: round3(endSec),
+          funcion: 'desarrollo',
+          motivo: 'Añadido para cubrir todos los clips',
+          texto: '',
+          words: [],
+          puntuacion_interes: 6,
+        };
+      }
+    }
+
+    if (!newCut) continue;
+
+    // Insert at chronological position according to ordenClips
+    const targetRank = rankByClip.has(clipIdx) ? rankByClip.get(clipIdx) : clipIdx;
+    let insertIdx = working.length;
+    const startSearchIdx = working.length > 0 && working[0].funcion === 'gancho' ? 1 : 0;
+
+    for (let i = startSearchIdx; i < working.length; i += 1) {
+      const c = working[i];
+      if (c.funcion === 'cierre' || c.funcion === 'remate') {
+        insertIdx = i;
+        break;
+      }
+      const cRank = rankByClip.has(c.clip_index) ? rankByClip.get(c.clip_index) : c.clip_index;
+      if (cRank > targetRank) {
+        insertIdx = i;
+        break;
+      }
+    }
+
+    working.splice(insertIdx, 0, newCut);
+    addedCuts.push(newCut);
+    notes.push(
+      `Se añadió el corte ${newCut.id} del clip C${clipIdx + 1} para cubrir todos los clips.`
+    );
+  }
+
+  return { cuts: working, notes, addedCuts };
+}
+
+/**
+ * Enforces duration target according to `durationMode` & `coverageMode`:
+ * - `libre`: never trims unless total exceeds `suggestedMaxSec * 1.15`.
+ * - `objetivo`: trims when total exceeds `targetDurationSec * 1.15`.
+ * - Trimming pass 1: shortens long cuts (> 6 s) by dropping fewest-word silence sub-cuts
+ *   (via `splitWordsBySilencePauses`) without reducing any cut below 2.5 s.
+ * - Trimming pass 2: removes whole cuts in priority order: `'contexto'` (lowest score),
+ *   `'desarrollo'` (lowest score), `'recurso'` (lowest score).
+ * - With `coverageMode: "todo"`, NEVER removes the last remaining cut of any clip.
+ * - ALWAYS preserves at least the highest-scored `'desarrollo'` cut of each clip that had one.
+ */
+export function enforceTargetDuration(cuts, optsOrTargetSec = {}) {
+  const opts =
+    typeof optsOrTargetSec === 'number'
+      ? { targetDurationSec: optsOrTargetSec, durationMode: 'objetivo', coverageMode: 'principal' }
+      : optsOrTargetSec || {};
+
+  const durationMode = normalizeDurationMode(opts.durationMode, 'objetivo');
+  const coverageMode = normalizeCoverageMode(opts.coverageMode, 'principal');
+  const rawTarget = Number(opts.targetDurationSec);
+  const target = Number.isFinite(rawTarget)
+    ? Math.max(10, Math.min(300, rawTarget))
+    : 45;
+  const suggestedMaxSec = Math.round(
+    Math.max(60, Math.min(300, Number(opts.suggestedMaxSec) || 120))
+  );
+
+  const maxSec = durationMode === 'libre' ? suggestedMaxSec * 1.15 : target * 1.15;
+  const minSec = durationMode === 'libre' ? 0 : target * 0.85;
+
+  const notes = [];
+  const removedCuts = [];
+  const working = Array.isArray(cuts) ? cuts.map((c) => ({ ...c })) : [];
+
+  // Record which clips originally had at least one 'desarrollo' cut
+  const clipsWithDesarrollo = new Set();
+  for (const c of working) {
+    if (c.funcion === 'desarrollo') {
+      clipsWithDesarrollo.add(c.clip_index);
+    }
+  }
+
+  // Pass 1: Shorten long cuts (> 6 s) by removing silence sub-cuts with fewest words (never < 2.5 s)
+  if (calcCutsTotalSec(working) > maxSec) {
+    for (let i = 0; i < working.length && calcCutsTotalSec(working) > maxSec; i += 1) {
+      const cut = working[i];
+      const cutDur = Math.max(0, (Number(cut.end_sec) || 0) - (Number(cut.start_sec) || 0));
+      if (cutDur <= SHORTEN_LONG_CUT_THRESHOLD_SEC) continue;
+      if (!Array.isArray(cut.words) || cut.words.length < 2) continue;
+
+      const subCuts = splitWordsBySilencePauses({
+        words: cut.words,
+        cutStartSec: cut.start_sec,
+        cutEndSec: cut.end_sec,
+        minBoundSec: cut.start_sec,
+        maxBoundSec: cut.end_sec,
+      });
+      if (subCuts.length <= 1) continue;
+
+      const kept = subCuts.map((sc, idx) => ({ ...sc, origIdx: idx }));
+      let shortened = false;
+
+      while (calcCutsTotalSec(working) > maxSec && kept.length > 1) {
+        const currentCutDur = kept.reduce(
+          (sum, sc) => sum + Math.max(0, sc.end_sec - sc.start_sec),
+          0
+        );
+
+        let dropIdx = -1;
+        let minWordCount = Infinity;
+        for (let k = 0; k < kept.length; k += 1) {
+          const pieceDur = Math.max(0, kept[k].end_sec - kept[k].start_sec);
+          if (currentCutDur - pieceDur < SHORTEN_MIN_CUT_DURATION_SEC - 1e-6) continue;
+          const wc = Array.isArray(kept[k].words) ? kept[k].words.length : 0;
+          if (wc < minWordCount) {
+            minWordCount = wc;
+            dropIdx = k;
+          }
+        }
+
+        if (dropIdx === -1) break;
+        const droppedPiece = kept.splice(dropIdx, 1)[0];
+        const savedSec = Math.max(0, droppedPiece.end_sec - droppedPiece.start_sec);
+        shortened = true;
+
+        // Reflect saved duration on working[i] temporarily for the loop condition
+        const newEnd = round3(Math.max(cut.start_sec + SHORTEN_MIN_CUT_DURATION_SEC, (working[i].end_sec || cut.end_sec) - savedSec));
+        working[i] = { ...working[i], end_sec: newEnd };
+      }
+
+      if (shortened) {
+        const replacementCuts = kept.map((sc, idx) => {
+          const scWords = (sc.words || []).map((w) => ({
+            start: round3(w.start),
+            end: round3(w.end),
+            text: w.text,
+          }));
+          return {
+            ...cut,
+            id: idx === 0 ? cut.id : `${cut.id}-p${idx + 1}`,
+            start_sec: round3(sc.start_sec),
+            end_sec: round3(sc.end_sec),
+            words: scWords,
+            texto: scWords.map((w) => w.text).join(' ').trim(),
+          };
+        });
+        const newTotalForCut = calcCutsTotalSec(replacementCuts);
+        working.splice(i, 1, ...replacementCuts);
+        i += replacementCuts.length - 1;
+        notes.push(
+          `Se acortó el corte largo ${cut.id} (${cutDur.toFixed(1)} s → ${newTotalForCut.toFixed(1)} s) eliminando sub-cortes con menos palabras.`
+        );
+      }
+    }
+  }
+
+  // Pass 2: Remove whole cuts in order: contexto -> desarrollo -> recurso (lowest score first)
+  const removalPriority = ['contexto', 'desarrollo', 'recurso'];
+
+  const canRemoveCut = (cutIdx) => {
+    const candidate = working[cutIdx];
+    if (!candidate) return false;
+
+    if (coverageMode === 'todo') {
+      let clipCount = 0;
+      for (const c of working) {
+        if (c.clip_index === candidate.clip_index) clipCount += 1;
+      }
+      if (clipCount <= 1) return false;
+    }
+
+    if (candidate.funcion === 'desarrollo' && clipsWithDesarrollo.has(candidate.clip_index)) {
+      let desarrolloForClip = 0;
+      for (const c of working) {
+        if (c.clip_index === candidate.clip_index && c.funcion === 'desarrollo') {
+          desarrolloForClip += 1;
+        }
+      }
+      if (desarrolloForClip <= 1) return false;
+    }
+
+    return true;
+  };
+
+  while (calcCutsTotalSec(working) > maxSec && working.length > 1) {
     let victimIdx = -1;
 
     for (const funcName of removalPriority) {
       let lowestScore = Infinity;
       for (let i = 0; i < working.length; i += 1) {
         if (working[i].funcion !== funcName) continue;
+        if (!canRemoveCut(i)) continue;
         const score = Number(working[i].puntuacion_interes) || 5;
         if (score < lowestScore) {
           lowestScore = score;
@@ -1084,25 +1660,16 @@ export function enforceTargetDuration(cuts, targetDurationSec) {
       if (victimIdx !== -1) break;
     }
 
-    if (victimIdx === -1) {
-      // Fallback: remove lowest-scored non-gancho cut
-      let lowestScore = Infinity;
-      for (let i = 0; i < working.length; i += 1) {
-        if (working[i].funcion === 'gancho' && working.length > 2) continue;
-        const score = Number(working[i].puntuacion_interes) || 5;
-        if (score < lowestScore) {
-          lowestScore = score;
-          victimIdx = i;
-        }
-      }
-    }
-
     if (victimIdx === -1) break;
-    working.splice(victimIdx, 1);
+
+    const [removed] = working.splice(victimIdx, 1);
+    const motivo = `Recorte de duración (${removed.funcion}, puntuación ${removed.puntuacion_interes ?? 5}/10)`;
+    removedCuts.push({ id: removed.id, motivo });
+    notes.push(`Se eliminó el corte ${removed.id} (${removed.funcion}): ${motivo}.`);
   }
 
-  const finalTotal = round3(calcTotal(working));
-  if (finalTotal < minSec) {
+  const finalTotal = round3(calcCutsTotalSec(working));
+  if (durationMode === 'objetivo' && finalTotal < minSec) {
     notes.push(
       `La duración resultante (${finalTotal.toFixed(1)} s) queda por debajo del objetivo (${target} s ±15 %) con el material sólido disponible.`
     );
@@ -1112,6 +1679,7 @@ export function enforceTargetDuration(cuts, targetDurationSec) {
     cuts: working,
     duracionTotalSec: finalTotal,
     notes,
+    removedCuts,
   };
 }
 
@@ -1136,6 +1704,9 @@ export function convertPlanSegmentsToCuts({
   featuredScoresById = new Map(),
   silenceTrimEnabled = true,
   targetDurationSec = 45,
+  durationMode = 'objetivo',
+  coverageMode = 'principal',
+  suggestedMaxSec = 120,
 }) {
   const safeSegmentos = Array.isArray(segmentos) ? segmentos : [];
   const totalSegments = safeSegmentos.length;
@@ -1437,6 +2008,7 @@ export function convertPlanSegmentsToCuts({
       guionResultante: '',
       durationNotes: [],
       validationNotes,
+      removedCuts: [],
       invalidSegments,
       invalidIds,
       totalSegments,
@@ -1445,7 +2017,17 @@ export function convertPlanSegmentsToCuts({
     };
   }
 
-  const enforced = enforceTargetDuration(rawCuts, targetDurationSec);
+  const deduped = deduplicateOverlappingCuts(rawCuts);
+  if (deduped.notes.length > 0) {
+    validationNotes.push(...deduped.notes);
+  }
+
+  const enforced = enforceTargetDuration(deduped.cuts, {
+    targetDurationSec,
+    durationMode,
+    coverageMode,
+    suggestedMaxSec,
+  });
   const guionResultante = enforced.cuts
     .map((c) => (c.texto ? c.texto : `[Recurso visual · ${(c.end_sec - c.start_sec).toFixed(1)}s]`))
     .join('\n');
@@ -1456,6 +2038,7 @@ export function convertPlanSegmentsToCuts({
     guionResultante,
     durationNotes: enforced.notes,
     validationNotes,
+    removedCuts: [...deduped.removedCuts, ...enforced.removedCuts],
     invalidSegments,
     invalidIds,
     totalSegments,
@@ -1466,8 +2049,10 @@ export function convertPlanSegmentsToCuts({
 
 /**
  * Executes Phase B script generation with tolerant validation and 1 guided retry
- * whenever > 30% of segments are discarded or the resulting script is empty.
- * Counted independently from Phase C's narrative coherence retry.
+ * whenever > 30% of segments are discarded, the resulting script is empty,
+ * or `coverageMode === "todo"` leaves useful non-discarded clips uncovered.
+ * If clips remain uncovered after retry in `coverageMode === "todo"`, inserts
+ * 1 deterministic cut per missing clip at its chronological position.
  */
 export async function runPhaseBWithValidationRetry({
   runPhaseB,
@@ -1476,10 +2061,22 @@ export async function runPhaseBWithValidationRetry({
   featuredScoresById = new Map(),
   silenceTrimEnabled = true,
   targetDurationSec = 45,
+  durationMode = 'objetivo',
+  coverageMode = 'principal',
+  suggestedMaxSec = 120,
+  ordenClips = null,
+  clipLogsByIndex = null,
   baseFeedback = null,
 }) {
+  const normalizedDurationMode = normalizeDurationMode(durationMode, 'objetivo');
+  const normalizedCoverageMode = normalizeCoverageMode(coverageMode, 'principal');
+
   const executeAndValidate = async (feedback) => {
     const phaseBResult = await runPhaseB(feedback);
+    const clipsDescartados = normalizeDiscardedClips(
+      phaseBResult?.clips_descartados,
+      clipDurations.length
+    );
     const converted = convertPlanSegmentsToCuts({
       segmentos: phaseBResult?.segmentos,
       sentencesByClip,
@@ -1487,44 +2084,110 @@ export async function runPhaseBWithValidationRetry({
       featuredScoresById,
       silenceTrimEnabled,
       targetDurationSec,
+      durationMode: normalizedDurationMode,
+      coverageMode: normalizedCoverageMode,
+      suggestedMaxSec,
     });
-    return { phaseBResult, converted };
+    const uncoveredClips =
+      normalizedCoverageMode === 'todo'
+        ? computeUncoveredClips({
+            ordenClips,
+            clipLogsByIndex,
+            sentencesByClip,
+            clipDurations,
+            cortes: converted.cortes,
+            clipsDescartados,
+          })
+        : [];
+    return { phaseBResult, converted, clipsDescartados, uncoveredClips };
+  };
+
+  const finalizeWithCoverageFallback = (attempt, validationRetried) => {
+    let { converted } = attempt;
+    const { phaseBResult, clipsDescartados, uncoveredClips } = attempt;
+
+    if (normalizedCoverageMode === 'todo' && uncoveredClips.length > 0) {
+      const filled = fillUncoveredClipsDeterministically({
+        uncoveredClips,
+        ordenClips,
+        clipLogsByIndex,
+        sentencesByClip,
+        clipDurations,
+        featuredScoresById,
+        cortes: converted.cortes,
+      });
+      const enforced = enforceTargetDuration(filled.cuts, {
+        targetDurationSec,
+        durationMode: normalizedDurationMode,
+        coverageMode: normalizedCoverageMode,
+        suggestedMaxSec,
+      });
+      const guionResultante = enforced.cuts
+        .map((c) =>
+          c.texto ? c.texto : `[Recurso visual · ${(c.end_sec - c.start_sec).toFixed(1)}s]`
+        )
+        .join('\n');
+      converted = {
+        ...converted,
+        cortes: enforced.cuts,
+        duracionTotalSec: enforced.duracionTotalSec,
+        guionResultante,
+        validationNotes: [...(converted.validationNotes || []), ...filled.notes],
+        durationNotes: [...(converted.durationNotes || []), ...enforced.notes],
+        removedCuts: [...(converted.removedCuts || []), ...enforced.removedCuts],
+      };
+    }
+
+    return {
+      phaseBResult,
+      converted,
+      clipsDescartados,
+      validationRetried,
+    };
   };
 
   const first = await executeAndValidate(baseFeedback);
-  const needsGuidedRetry =
+  const needsInvalidRetry =
     first.converted.cortes.length === 0 ||
     first.converted.discardRatio > PHASE_B_MAX_DISCARD_RATIO;
+  const needsCoverageRetry =
+    normalizedCoverageMode === 'todo' && first.uncoveredClips.length > 0;
 
-  if (!needsGuidedRetry) {
-    return {
-      phaseBResult: first.phaseBResult,
-      converted: first.converted,
-      validationRetried: false,
-    };
+  if (!needsInvalidRetry && !needsCoverageRetry) {
+    return finalizeWithCoverageFallback(first, false);
   }
 
-  const invalidIdsText =
-    first.converted.invalidIds.length > 0
-      ? first.converted.invalidIds
-          .map((id) => (id === '' ? '"" (vacío)' : `"${id}"`))
-          .join(', ')
-      : '(sin IDs válidos o recursos sin clip/tiempos)';
+  const problemas = [...(Array.isArray(baseFeedback?.problemas) ? baseFeedback.problemas : [])];
+  const cambios = [...(Array.isArray(baseFeedback?.cambios) ? baseFeedback.cambios : [])];
 
-  const guidedFeedback = {
-    problemas: [
-      ...(Array.isArray(baseFeedback?.problemas) ? baseFeedback.problemas : []),
-      `Se descartaron ${first.converted.discardedCount} de ${first.converted.totalSegments} cortes por referencias inválidas. IDs inválidos detectados: ${invalidIdsText}.`,
-    ],
-    cambios: [
-      ...(Array.isArray(baseFeedback?.cambios) ? baseFeedback.cambios : []),
-      'Usa solo los IDs C{clip}-F{nnn} proporcionados en la lista de frases, o funcion "recurso" (tipo "recurso") con clip_index, desde y hasta válidos (1-4 s).',
-    ],
-  };
+  if (needsInvalidRetry) {
+    const invalidIdsText =
+      first.converted.invalidIds.length > 0
+        ? first.converted.invalidIds
+            .map((id) => (id === '' ? '"" (vacío)' : `"${id}"`))
+            .join(', ')
+        : '(sin IDs válidos o recursos sin clip/tiempos)';
+    problemas.push(
+      `Se descartaron ${first.converted.discardedCount} de ${first.converted.totalSegments} cortes por referencias inválidas. IDs inválidos detectados: ${invalidIdsText}.`
+    );
+    cambios.push(
+      'Usa solo los IDs C{clip}-F{nnn} proporcionados en la lista de frases, o funcion "recurso" (tipo "recurso") con clip_index, desde y hasta válidos (1-4 s).'
+    );
+  }
 
-  const second = await executeAndValidate(guidedFeedback);
+  if (needsCoverageRetry) {
+    const missingSummary = first.uncoveredClips
+      .map((u) => `${u.clipLabel} (${u.resumen})`)
+      .join(', ');
+    problemas.push(`Faltan estos clips: ${missingSummary}`);
+    cambios.push(
+      'Incluye al menos 1 segmento (frases o recurso) para cada clip faltante en su orden cronológico, o justifica su omisión en clips_descartados solo si no tiene frases ni momentos con calidad "ok".'
+    );
+  }
 
-  if (second.converted.cortes.length === 0) {
+  const second = await executeAndValidate({ problemas, cambios });
+
+  if (second.converted.cortes.length === 0 && second.uncoveredClips.length === 0) {
     const invalidCount =
       second.converted.discardedCount > 0
         ? second.converted.discardedCount
@@ -1534,11 +2197,18 @@ export async function runPhaseBWithValidationRetry({
     );
   }
 
-  return {
-    phaseBResult: second.phaseBResult,
-    converted: second.converted,
-    validationRetried: true,
-  };
+  const finalized = finalizeWithCoverageFallback(second, true);
+  if (finalized.converted.cortes.length === 0) {
+    const invalidCount =
+      second.converted.discardedCount > 0
+        ? second.converted.discardedCount
+        : first.converted.discardedCount;
+    throw new Error(
+      `[Análisis IA] Gemini no devolvió un guion válido tras 2 intentos (${invalidCount} cortes inválidos).`
+    );
+  }
+
+  return finalized;
 }
 
 /**
@@ -1611,8 +2281,60 @@ export function mapPhaseBOverlaysToCuts({ rawOverlays, cortes, sentencesByClip }
     );
 
     if (spokenCandidates.length === 0) {
+      // Relocate overlay to nearest preserved spoken cut of the same clip_index where it fits
+      const ovDur = round3((Number(raw.end_sec) || 0) - (Number(raw.start_sec) || 0));
+      const sameClipSpokenCuts = safeCuts.filter(
+        (c) => c.funcion !== 'recurso' && c.clip_index === sentenceEntry.clipIndex
+      );
+
+      const fittingCuts = sameClipSpokenCuts
+        .map((c) => {
+          const cutDur = Math.max(0, (Number(c.end_sec) || 0) - (Number(c.start_sec) || 0));
+          const minOff = c.funcion === 'gancho' ? OVERLAY_GANCHO_SAFE_START_SEC : 0;
+          const fitsBounds = ovDur > 0 && cutDur - minOff >= ovDur - 1e-6;
+          const fitsCoverage = ovDur <= cutDur * OVERLAY_MAX_ANCHOR_COVERAGE_RATIO + 1e-6;
+          const midSec = ((Number(c.start_sec) || 0) + (Number(c.end_sec) || 0)) / 2;
+          return {
+            cut: c,
+            cutDur,
+            minOff,
+            fitsBounds,
+            fitsCoverage,
+            distance: Math.abs(midSec - targetClipSec),
+          };
+        })
+        .filter((entry) => entry.fitsBounds);
+
+      // Prefer cuts that also satisfy the 70% max coverage rule, then nearest in source time
+      fittingCuts.sort((a, b) => {
+        if (a.fitsCoverage !== b.fitsCoverage) return a.fitsCoverage ? -1 : 1;
+        return a.distance - b.distance;
+      });
+
+      if (fittingCuts.length === 0) {
+        notes.push(
+          `Se descartó 1 overlay porque la frase ancla (${phraseId}) no quedó incluida en ningún corte hablado y el clip C${sentenceEntry.clipIndex + 1} no conserva ningún corte donde quepa.`
+        );
+        continue;
+      }
+
+      const relocated = fittingCuts[0];
+      const maxOff = Math.max(relocated.minOff, relocated.cutDur - ovDur);
+      const rawLocalOffset = Math.max(0, targetClipSec - (Number(relocated.cut.start_sec) || 0));
+      const clampedOffset = round3(Math.max(relocated.minOff, Math.min(maxOff, rawLocalOffset)));
+
+      mappedOverlays.push({
+        id: raw.id || `ov-${String(mappedOverlays.length + 1).padStart(3, '0')}`,
+        anchorCutId: relocated.cut.id,
+        clip_index: Number(raw.clip_index),
+        start_sec: Number(raw.start_sec),
+        end_sec: Number(raw.end_sec),
+        offsetSec: clampedOffset,
+        motivo: String(raw.motivo || 'Plano recurso').trim(),
+        encuadreX: Number.isFinite(Number(raw.encuadreX)) ? Number(raw.encuadreX) : 0.5,
+      });
       notes.push(
-        `Se descartó 1 overlay porque la frase ancla (${phraseId}) no quedó incluida en ningún corte hablado.`
+        `Se reubicó 1 overlay de la frase ${phraseId} al corte ${relocated.cut.id} (clip C${sentenceEntry.clipIndex + 1}).`
       );
       continue;
     }
@@ -1827,7 +2549,14 @@ export function validateAndFilterOverlays({
 
 // ---------- Phase C: Script Coherence Review ----------
 
-export async function runPhaseCScriptReview({ apiKey, model, cortes, guionResultante }) {
+export async function runPhaseCScriptReview({
+  apiKey,
+  model,
+  cortes,
+  guionResultante,
+  ordenClips = null,
+  clipLogsByIndex = null,
+}) {
   const timelineSummary = cortes
     .map((c, idx) => {
       const dur = (c.end_sec - c.start_sec).toFixed(1);
@@ -1836,18 +2565,38 @@ export async function runPhaseCScriptReview({ apiKey, model, cortes, guionResult
     })
     .join('\n');
 
+  const usedClipSet = new Set((Array.isArray(cortes) ? cortes : []).map((c) => c.clip_index));
+  const clipIndices =
+    Array.isArray(ordenClips) && ordenClips.length > 0
+      ? ordenClips
+      : clipLogsByIndex instanceof Map
+      ? Array.from(clipLogsByIndex.keys())
+      : [];
+
+  const clipsCoverageBlock =
+    clipIndices.length > 0 && clipLogsByIndex instanceof Map
+      ? `\nClips grabados del día (usados vs sin usar):\n${clipIndices
+          .map((clipIdx) => {
+            const log = clipLogsByIndex.get(clipIdx) || {};
+            const status = usedClipSet.has(clipIdx) ? 'USADO' : 'SIN USAR';
+            return `- C${clipIdx + 1} [${status}] · Lugar: ${log.lugar || 'desconocido'} · Resumen: ${log.resumen || 'Sin resumen'}`;
+          })
+          .join('\n')}\n`
+      : '';
+
   const prompt = `Revisa este guion de montaje final para un vídeo vertical de TikTok/Reels:
 
 Cortes en orden de montaje:
 ${timelineSummary}
-
+${clipsCoverageBlock}
 Guion resultante completo:
 ${guionResultante}
 
-Responde con honestidad editorial a estas tres preguntas:
+Responde con honestidad editorial a estas cuatro preguntas:
 1. ¿Se entiende como historia completa para alguien que no estuvo allí?
 2. ¿El gancho de los primeros segundos engancha de verdad?
 3. ¿Hay saltos sin sentido o frases que dependen de algo que se cortó?
+4. ¿Falta algún lugar o momento importante del día?
 
 Devuelve JSON con:
 - coherente: true si funciona bien tal cual; false si hay fallos narrativos claros.
@@ -1858,7 +2607,7 @@ Devuelve JSON con:
     apiKey,
     model,
     systemInstruction:
-      'Eres director de montaje exigente. Detectas saltos narrativos, frases huérfanas y ganchos flojos. Sé conciso y constructivo.',
+      'Eres director de montaje exigente. Detectas saltos narrativos, frases huérfanas, lugares omitidos y ganchos flojos. Sé conciso y constructivo.',
     parts: [{ text: prompt }],
     responseSchema: PHASE_C_SCHEMA,
     mediaResolution: 'MEDIA_RESOLUTION_LOW',
@@ -1896,7 +2645,10 @@ export async function analyzeCloudJob({
   const model = sanitizeModelName(options.model || process.env.GEMINI_MODEL || 'gemini-3.8-flash');
   const stylePreset = options.stylePreset || 'funny_jumpcut';
   const customInstruction = String(options.customInstruction || '').trim();
-  const targetDurationSec = Math.max(15, Number(options.targetDurationSec) || 45);
+  const durationMode = normalizeDurationMode(options.durationMode, 'objetivo');
+  const coverageMode = normalizeCoverageMode(options.coverageMode, 'principal');
+  const transcriptionVocabulary = normalizeTranscriptionVocabulary(options.transcriptionVocabulary);
+  const targetDurationSec = Math.max(15, Math.min(300, Number(options.targetDurationSec) || 45));
   const silenceTrimEnabled = options.silenceTrimEnabled !== false;
   const voiceoverBrollEnabled = options.voiceoverBrollEnabled !== false;
   const brollDensity = normalizeBrollDensity(options.brollDensity, 'media');
@@ -1931,13 +2683,21 @@ export async function analyzeCloudJob({
   // 2. Transcription stage (20..55) with Drive cache lookup/save
   await report('transcripcion', 22);
   const sentencesByClip = new Map();
+  const transcriptCacheOptions = {
+    vocab: transcriptionVocabulary,
+    whisperModel,
+  };
 
   for (let i = 0; i < clipCount; i += 1) {
     const srcMeta = manifest.sourceFiles?.[i] || {};
     let transcript = null;
 
     if (getCachedTranscript && srcMeta.driveFileId) {
-      transcript = await getCachedTranscript(srcMeta.driveFileId, srcMeta.modifiedTime || '');
+      transcript = await getCachedTranscript(
+        srcMeta.driveFileId,
+        srcMeta.modifiedTime || '',
+        transcriptCacheOptions
+      );
     }
 
     if (!transcript) {
@@ -1956,6 +2716,7 @@ export async function analyzeCloudJob({
           whisperDevice,
           whisperComputeType,
           lang: 'es',
+          vocab: transcriptionVocabulary,
           onWhisperFallbackCpu,
           onWhisperDevice,
           env: whisperEnv,
@@ -1964,7 +2725,12 @@ export async function analyzeCloudJob({
       }
 
       if (saveCachedTranscript && srcMeta.driveFileId) {
-        await saveCachedTranscript(srcMeta.driveFileId, srcMeta.modifiedTime || '', transcript);
+        await saveCachedTranscript(
+          srcMeta.driveFileId,
+          srcMeta.modifiedTime || '',
+          transcript,
+          transcriptCacheOptions
+        );
       }
     }
 
@@ -1978,6 +2744,8 @@ export async function analyzeCloudJob({
     const pct = 22 + Math.round(((i + 1) / clipCount) * 33);
     await report('transcripcion', pct);
   }
+
+  const suggestedMaxSec = computeSuggestedMaxSec(sentencesByClip);
 
   // 3. Vision stage — Phase A per clip (55..80)
   await report('vision', 56);
@@ -2026,7 +2794,7 @@ export async function analyzeCloudJob({
     await report('vision', pct);
   }
 
-  // 4. Script stage — Phase B global script (80..92), with tolerant validation & 1 guided retry (>30% invalid or empty)
+  // 4. Script stage — Phase B global script (80..92), with tolerant validation, coverage check & 1 guided retry
   await report('guion', 82);
   const invokePhaseB = (feedback = null) =>
     runPhaseBGlobalScript({
@@ -2035,6 +2803,9 @@ export async function analyzeCloudJob({
       stylePreset,
       customInstruction,
       targetDurationSec,
+      durationMode,
+      coverageMode,
+      suggestedMaxSec,
       orderedClipIndices: ordenClips,
       clipLogsByIndex,
       sentencesByClip,
@@ -2051,17 +2822,25 @@ export async function analyzeCloudJob({
     featuredScoresById,
     silenceTrimEnabled,
     targetDurationSec,
+    durationMode,
+    coverageMode,
+    suggestedMaxSec,
+    ordenClips,
+    clipLogsByIndex,
   });
   let phaseBResult = phaseBAttempt.phaseBResult;
   let converted = phaseBAttempt.converted;
+  let clipsDescartados = phaseBAttempt.clipsDescartados || [];
 
-  // 5. Review stage — Phase C (92..100), max 1 Phase B coherence retry if coherente === false (separate from validation retry)
+  // 5. Review stage — Phase C (92..100), max 1 Phase B coherence retry if coherente === false (passes through same coverage & trimming rules)
   await report('revision', 92);
   let review = await runPhaseCScriptReview({
     apiKey,
     model,
     cortes: converted.cortes,
     guionResultante: converted.guionResultante,
+    ordenClips,
+    clipLogsByIndex,
   });
 
   if (review && review.coherente === false) {
@@ -2073,16 +2852,24 @@ export async function analyzeCloudJob({
       featuredScoresById,
       silenceTrimEnabled,
       targetDurationSec,
+      durationMode,
+      coverageMode,
+      suggestedMaxSec,
+      ordenClips,
+      clipLogsByIndex,
       baseFeedback: review,
     });
     phaseBResult = phaseBAttempt.phaseBResult;
     converted = phaseBAttempt.converted;
+    clipsDescartados = phaseBAttempt.clipsDescartados || [];
 
     review = await runPhaseCScriptReview({
       apiKey,
       model,
       cortes: converted.cortes,
       guionResultante: converted.guionResultante,
+      ordenClips,
+      clipLogsByIndex,
     });
   }
 
@@ -2130,6 +2917,7 @@ export async function analyzeCloudJob({
       notas,
     },
     cortes: converted.cortes,
+    ...(clipsDescartados.length > 0 ? { clipsDescartados } : {}),
     ...(voiceoverBrollEnabled ? { overlays: validatedOverlays } : {}),
   };
 }

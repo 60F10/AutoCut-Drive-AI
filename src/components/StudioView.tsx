@@ -33,6 +33,9 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  AnalyzeCoverageMode,
+  AnalyzeDurationMode,
+  AnalyzeDurationPresetChoice,
   ExportQuality,
   PcJobSyncEntry,
   PlanCutFunction,
@@ -42,6 +45,7 @@ import type {
   TikTokEditOptions,
 } from '../types';
 import { resolveSubtitleStyleById } from '../utils/subtitleStyles';
+import { ANALYZE_DURATION_OPTIONS } from './EditStyleControls';
 import {
   buildCombinedEditedFilename,
   buildEditedFilename,
@@ -53,8 +57,10 @@ import {
   formatPcJobStatusLabel,
   formatSeconds,
   getBaseName,
+  inferAnalyzeDurationChoice,
   isMobileViewportOrUserAgent,
   remapSubtitlesToFinalTimeline,
+  resolveAnalyzeDurationChoice,
   shouldRecommendPcRender,
 } from '../utils/videoPipeline';
 import {
@@ -80,7 +86,15 @@ interface StudioViewProps {
   onRenderRemote: (itemId: string, subtitleStyle?: SubtitleStyleProfile) => void;
   onSendToCloud: (itemId: string, subtitleStyle?: SubtitleStyleProfile) => void;
   onSendToPc: (itemId: string, subtitleStyle?: SubtitleStyleProfile) => void;
-  onRedoStory: (itemId: string, instruction: string) => void;
+  onRedoStory: (
+    itemId: string,
+    instruction: string,
+    storyOptions?: {
+      durationMode: AnalyzeDurationMode;
+      coverageMode: AnalyzeCoverageMode;
+      targetDurationSec: number;
+    }
+  ) => void;
   onRetryCloudDispatch: (jobFileId: string) => void;
   onFallbackPcJobToCloud: (jobFileId: string, kind: 'render' | 'analyze') => void;
   cloudRenderConfigured: boolean;
@@ -371,6 +385,9 @@ export function StudioView({
     };
   }, [currentItem]);
 
+  const [redoDurationChoice, setRedoDurationChoice] = useState<AnalyzeDurationPresetChoice>('preset');
+  const [redoCoverageMode, setRedoCoverageMode] = useState<AnalyzeCoverageMode>('principal');
+
   useEffect(() => {
     setDemoPlaying(false);
     setDemoCutIndex(0);
@@ -378,7 +395,23 @@ export function StudioView({
     setShowFullScript(false);
     setShowRedoStory(false);
     setRedoInstruction(currentItem?.customInstruction ?? '');
-  }, [currentItem?.id]);
+    setRedoDurationChoice(
+      inferAnalyzeDurationChoice(
+        currentItem?.analyzeDurationMode,
+        currentItem?.analyzeTargetDurationSec,
+        currentItem?.isMultiClip
+      )
+    );
+    setRedoCoverageMode(
+      currentItem?.analyzeCoverageMode ?? (currentItem?.isMultiClip ? 'todo' : 'principal')
+    );
+  }, [
+    currentItem?.id,
+    currentItem?.analyzeDurationMode,
+    currentItem?.analyzeCoverageMode,
+    currentItem?.analyzeTargetDurationSec,
+    currentItem?.isMultiClip,
+  ]);
 
   useEffect(() => {
     if (!demoPlaying || !currentItem || currentItem.editedUrl || enabledCuts.length === 0) {
@@ -486,8 +519,16 @@ export function StudioView({
     (plan.subtitulos && plan.subtitulos.length > 0) || hasWordLevelSubtitles
   );
   const hasCloudStoryInfo = Boolean(
-    plan.gancho || plan.historia || plan.guionResultante || plan.revision
+    plan.gancho || plan.historia || plan.guionResultante || plan.revision || (plan.clipsDescartados && plan.clipsDescartados.length > 0)
   );
+  const totalClipsCount = Math.max(
+    currentItem.sourceClips?.length ?? 0,
+    plan.ordenClips?.length ?? 0,
+    plan.cortes.reduce((max, c) => Math.max(max, (c.clip_index ?? 0) + 1), 0),
+    1
+  );
+  const usedClipsCount = new Set(plan.cortes.map((c) => Math.max(0, c.clip_index ?? 0))).size;
+  const discardedClips = plan.clipsDescartados ?? [];
   const activeDemoCut =
     enabledCuts.find((c) => c.id === activeCutId) ?? enabledCuts[demoCutIndex] ?? plan.cortes[0];
 
@@ -1408,6 +1449,15 @@ export function StudioView({
                   {enabledCuts.length} / {plan.cortes.length}
                 </strong>
               </div>
+              <div>
+                <span>Clips usados: </span>
+                <strong
+                  data-testid="studio-clips-used"
+                  className="font-mono tabular-nums text-[#00f0ff]"
+                >
+                  {usedClipsCount} de {totalClipsCount}
+                </strong>
+              </div>
             </div>
 
             {/* Cloud Story Overview Card (titulo, gancho, historia, revision.notas, Ver guion, Rehacer historia) */}
@@ -1460,6 +1510,31 @@ export function StudioView({
                     >
                       {plan.historia}
                     </p>
+                  </div>
+                )}
+
+                {discardedClips.length > 0 && (
+                  <div
+                    data-testid="studio-discarded-clips"
+                    className="rounded-sm border border-[#ff2a85]/28 bg-[#ff2a85]/[0.06] px-3 py-2 space-y-1"
+                  >
+                    <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-[#ff85b8]">
+                      Clips descartados ({discardedClips.length})
+                    </p>
+                    <ul className="space-y-1 text-[11px] text-[#ffd4e5] list-disc list-inside">
+                      {discardedClips.map((d) => {
+                        const clipLabel = getClipDisplayLabel(d.clip_index);
+                        return (
+                          <li key={d.clip_index} className="leading-relaxed">
+                            <span className="font-mono font-semibold text-white">
+                              {clipLabel.short}
+                              {clipLabel.name ? ` (${clipLabel.name})` : ''}
+                            </span>
+                            : {d.motivo}
+                          </li>
+                        );
+                      })}
+                    </ul>
                   </div>
                 )}
 
@@ -1522,23 +1597,101 @@ export function StudioView({
                 {showRedoStory && (
                   <div
                     data-testid="studio-redo-story-form"
-                    className="rounded-sm border border-[#ff2a85]/35 bg-[#0c0f1a] p-3 space-y-2.5"
+                    className="rounded-sm border border-[#ff2a85]/35 bg-[#0c0f1a] p-3 space-y-3"
                   >
-                    <label
-                      htmlFor="studio-redo-story-input"
-                      className="block text-[11px] font-medium text-[#EEF5FF]"
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="studio-redo-story-input"
+                        className="block text-[11px] font-medium text-[#EEF5FF]"
+                      >
+                        Nueva indicación para Gemini (reutiliza la transcripción en caché de Drive)
+                      </label>
+                      <input
+                        id="studio-redo-story-input"
+                        data-testid="studio-redo-story-input"
+                        type="text"
+                        value={redoInstruction}
+                        onChange={(e) => setRedoInstruction(e.target.value)}
+                        placeholder="Ej: Hazlo más dinámico, empieza por el momento gracioso y déjalo en 35s..."
+                        className="h-9 w-full rounded-md border border-[#00f0ff]/25 bg-[#05060a] px-3 text-xs text-[#EEF5FF] placeholder:text-[#5F738E] focus:border-[#00f0ff] focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-medium text-[#C8D7EC]">Duración</p>
+                      <div
+                        role="radiogroup"
+                        aria-label="Duración para rehacer historia"
+                        className="grid grid-cols-1 sm:grid-cols-2 gap-1.5"
+                      >
+                        {ANALYZE_DURATION_OPTIONS.map((opt) => {
+                          const selected = redoDurationChoice === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected}
+                              data-testid={`studio-redo-duration-${opt.id}`}
+                              onClick={() => setRedoDurationChoice(opt.id)}
+                              className={`min-h-[38px] rounded-md border px-2.5 py-1.5 text-left transition-colors ${
+                                selected
+                                  ? 'border-[#00f0ff] bg-[#00f0ff]/14 text-[#00f0ff]'
+                                  : 'border-[#00f0ff]/20 bg-[#05060a] text-[#94A8C4] hover:border-[#00f0ff]/45 hover:text-[#EEF5FF]'
+                              }`}
+                            >
+                              <p className="font-mono text-[11px] font-semibold leading-tight">
+                                {opt.label}
+                              </p>
+                              <p className="text-[10px] text-[#8EA2BD] leading-tight mt-0.5">
+                                {opt.hint}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={redoCoverageMode === 'todo'}
+                      data-testid="studio-redo-coverage-all-clips-toggle"
+                      onClick={() =>
+                        setRedoCoverageMode((prev) => (prev === 'todo' ? 'principal' : 'todo'))
+                      }
+                      className={`flex min-h-[42px] w-full items-center justify-between gap-2.5 rounded-md border px-3 py-2 text-left transition-colors ${
+                        redoCoverageMode === 'todo'
+                          ? 'border-[#ff2a85]/55 bg-[#ff2a85]/12 text-[#EEF5FF]'
+                          : 'border-[#00f0ff]/18 bg-[#05060a] text-[#8EA2BD] hover:border-[#00f0ff]/35'
+                      }`}
                     >
-                      Nueva indicación para Gemini (reutiliza la transcripción en caché de Drive)
-                    </label>
-                    <input
-                      id="studio-redo-story-input"
-                      data-testid="studio-redo-story-input"
-                      type="text"
-                      value={redoInstruction}
-                      onChange={(e) => setRedoInstruction(e.target.value)}
-                      placeholder="Ej: Hazlo más dinámico, empieza por el momento gracioso y déjalo en 35s..."
-                      className="h-9 w-full rounded-md border border-[#00f0ff]/25 bg-[#05060a] px-3 text-xs text-[#EEF5FF] placeholder:text-[#5F738E] focus:border-[#00f0ff] focus:outline-none"
-                    />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-[#EEF5FF] leading-tight">
+                          Que salgan todos los clips
+                        </p>
+                        <p className="mt-0.5 text-[10px] text-[#8EA2BD] leading-snug">
+                          Incluye al menos 1 segmento de cada clip útil en orden cronológico
+                        </p>
+                      </div>
+                      <span
+                        aria-hidden="true"
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          redoCoverageMode === 'todo'
+                            ? 'border-[#ff2a85] bg-[#ff2a85]/35'
+                            : 'border-[#00f0ff]/25 bg-[#0c0f1a]'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                            redoCoverageMode === 'todo'
+                              ? 'translate-x-4 bg-[#ff2a85]'
+                              : 'translate-x-0.5 bg-[#6A7E99]'
+                          }`}
+                        />
+                      </span>
+                    </button>
+
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[10px] text-[#8EA2BD]">
                         No vuelve a ejecutar Whisper si la transcripción ya está en _AutoCut_Jobs/_cache.
@@ -1555,7 +1708,15 @@ export function StudioView({
                             : 'Generar un nuevo guion en la nube reutilizando la transcripción'
                         }
                         onClick={() => {
-                          onRedoStory(currentItem.id, redoInstruction);
+                          const resolved = resolveAnalyzeDurationChoice(
+                            redoDurationChoice,
+                            currentItem.stylePreset || 'funny_jumpcut'
+                          );
+                          onRedoStory(currentItem.id, redoInstruction, {
+                            durationMode: resolved.durationMode,
+                            coverageMode: redoCoverageMode,
+                            targetDurationSec: resolved.targetDurationSec,
+                          });
                           setShowRedoStory(false);
                         }}
                         className="cyber-btn-magenta inline-flex h-8 items-center gap-1.5 px-3 text-[11px] font-semibold disabled:opacity-45 whitespace-nowrap"

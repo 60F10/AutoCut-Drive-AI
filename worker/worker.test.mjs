@@ -53,14 +53,21 @@ import {
   shouldCloudWorkerClaimJob,
 } from './cloud-worker.mjs';
 import {
+  PHASE_B_MANDATORY_COVERAGE_INSTRUCTION,
   PHASE_B_SCHEMA,
   PHASE_B_WITH_OVERLAYS_SCHEMA,
   buildPhaseBSystemInstruction,
   claimJobAtomically,
+  computeSuggestedMaxSec,
+  computeUncoveredClips,
   convertPlanSegmentsToCuts,
+  deduplicateOverlappingCuts,
   enforceTargetDuration,
+  fillUncoveredClipsDeterministically,
   formatSentencesForPrompt,
   mapPhaseBOverlaysToCuts,
+  normalizeCoverageMode,
+  normalizeDurationMode,
   parseWhisperDeviceLine,
   runPhaseBWithValidationRetry,
   stripBenignWhisperStderr,
@@ -783,7 +790,7 @@ test('Silence sub-cuts split pauses > 0.45 s with ±0.08 s margins, discard < 0.
   assert.equal(converted.cortes[1].texto, 'funciona genial!');
 });
 
-test('enforceTargetDuration trims lowest-scored "desarrollo" cuts first when > +15% and adds Spanish note when < -15%', () => {
+test('enforceTargetDuration trims lowest-scored "desarrollo" while preserving the highest-scored desarrollo per clip and adds Spanish note when < -15%', () => {
   // Target 20s -> max 23s. Total below = 32s.
   const longCuts = [
     { id: 'c1', clip_index: 0, start_sec: 0, end_sec: 8, funcion: 'gancho', puntuacion_interes: 9 },
@@ -793,15 +800,17 @@ test('enforceTargetDuration trims lowest-scored "desarrollo" cuts first when > +
   ];
 
   const trimmed = enforceTargetDuration(longCuts, 20);
-  // Must drop c2 (desarrollo score 5) first, then c3 (desarrollo score 8) to get <= 23s, keeping gancho & remate!
+  // Drops c2 (desarrollo score 5) but MUST preserve c3 (highest-scored desarrollo of clip 0), keeping gancho & remate!
   assert.deepEqual(
     trimmed.cuts.map((c) => c.id),
-    ['c1', 'c4']
+    ['c1', 'c3', 'c4']
   );
-  assert.equal(trimmed.duracionTotalSec, 16);
-  // 16s < 17s (20 * 0.85) -> also records informative note
-  assert.ok(trimmed.notes.length >= 1);
-  assert.ok(trimmed.notes[0].includes('por debajo del objetivo'));
+  assert.equal(trimmed.duracionTotalSec, 24);
+  assert.deepEqual(
+    trimmed.removedCuts.map((r) => r.id),
+    ['c2']
+  );
+  assert.ok(trimmed.notes.some((n) => n.includes('c2')));
 
   // Under-target case (< -15 %) keeps all cuts and adds Spanish note
   const shortCuts = [
@@ -2290,5 +2299,355 @@ test('buildFinalAssemblyFfmpegArgs appends -t before -movflags when targetDurati
   });
   assert.equal(assWithoutTarget.includes('-t'), false);
 });
+
+test('Cobertura y duración libre: enforceTargetDuration respeta modo libre, acorta cortes >6s por pausas (>=2.5s), prioriza contexto->desarrollo->recurso y protege último corte por clip', () => {
+  // 1. Mode 'libre' with suggestedMaxSec=120 (max 138s): 110s total must NOT remove any cut
+  const libreCuts = Array.from({ length: 11 }, (_, idx) => ({
+    id: `L${idx + 1}`,
+    clip_index: idx,
+    start_sec: 0,
+    end_sec: 10,
+    funcion: idx === 0 ? 'gancho' : idx === 10 ? 'cierre' : 'desarrollo',
+    puntuacion_interes: 7,
+  }));
+  const libreResult = enforceTargetDuration(libreCuts, {
+    targetDurationSec: 50,
+    durationMode: 'libre',
+    coverageMode: 'todo',
+    suggestedMaxSec: 120,
+  });
+  assert.equal(libreResult.cuts.length, 11);
+  assert.equal(libreResult.duracionTotalSec, 110);
+  assert.deepEqual(libreResult.removedCuts, []);
+
+  // 2. Shorten long cut (> 6s) by dropping fewest-word silence sub-cut without going below 2.5s
+  const longCutWithPauses = {
+    id: 'long-1',
+    clip_index: 0,
+    start_sec: 0,
+    end_sec: 9.0,
+    funcion: 'desarrollo',
+    puntuacion_interes: 8,
+    words: [
+      { start: 0.1, end: 0.9, text: 'Llegamos' },
+      { start: 1.0, end: 1.8, text: 'al' },
+      { start: 1.9, end: 2.6, text: 'túnel' },
+      { start: 2.7, end: 3.4, text: 'de' },
+      { start: 3.5, end: 4.3, text: 'El' },
+      { start: 4.4, end: 5.1, text: 'Batán' },
+      // > 0.45 s silence gap before a 1-word tail (fewest words)
+      { start: 6.2, end: 8.8, text: 'increíble' },
+    ],
+  };
+  const shortenedRes = enforceTargetDuration(
+    [
+      longCutWithPauses,
+      { id: 'end-1', clip_index: 1, start_sec: 0, end_sec: 4.0, funcion: 'cierre', puntuacion_interes: 9 },
+    ],
+    {
+      targetDurationSec: 9, // max 10.35s, initial total 13s
+      durationMode: 'objetivo',
+      coverageMode: 'todo',
+    }
+  );
+  assert.equal(shortenedRes.cuts.length, 2);
+  const keptLong = shortenedRes.cuts.find((c) => c.id === 'long-1');
+  assert.ok(keptLong);
+  assert.ok(keptLong.end_sec - keptLong.start_sec >= 2.5);
+  assert.ok(keptLong.end_sec - keptLong.start_sec < 6.0);
+  assert.ok(shortenedRes.notes.some((n) => n.includes('Se acortó el corte largo long-1')));
+
+  // 3. Removal order: contexto -> desarrollo -> recurso, NEVER removing last cut of clip in 'todo' or highest-scored desarrollo
+  const multiClipCuts = [
+    { id: 'c0-hook', clip_index: 0, start_sec: 0, end_sec: 4, funcion: 'gancho', puntuacion_interes: 9 },
+    { id: 'c0-ctx', clip_index: 0, start_sec: 4, end_sec: 10, funcion: 'contexto', puntuacion_interes: 6 },
+    { id: 'c1-dev-low', clip_index: 1, start_sec: 0, end_sec: 6, funcion: 'desarrollo', puntuacion_interes: 5 },
+    { id: 'c1-dev-hi', clip_index: 1, start_sec: 6, end_sec: 12, funcion: 'desarrollo', puntuacion_interes: 9 },
+    { id: 'c2-only-ctx', clip_index: 2, start_sec: 0, end_sec: 6, funcion: 'contexto', puntuacion_interes: 4 },
+    { id: 'c1-rec', clip_index: 1, start_sec: 12, end_sec: 17, funcion: 'recurso', puntuacion_interes: 6 },
+    { id: 'c3-end', clip_index: 3, start_sec: 0, end_sec: 4, funcion: 'cierre', puntuacion_interes: 9 },
+  ];
+  // Total = 37s, target = 20s -> max 23s
+  const trimmedMulti = enforceTargetDuration(multiClipCuts, {
+    targetDurationSec: 20,
+    durationMode: 'objetivo',
+    coverageMode: 'todo',
+  });
+  // Must remove c0-ctx first (contexto, clip 0 has hook), then c1-dev-low (desarrollo low), then c1-rec (recurso),
+  // MUST keep c2-only-ctx (last cut of clip 2!) and MUST keep c1-dev-hi (highest-scored desarrollo of clip 1!)
+  assert.deepEqual(
+    trimmedMulti.removedCuts.map((r) => r.id),
+    ['c0-ctx', 'c1-dev-low', 'c1-rec']
+  );
+  assert.deepEqual(
+    trimmedMulti.cuts.map((c) => c.id),
+    ['c0-hook', 'c1-dev-hi', 'c2-only-ctx', 'c3-end']
+  );
+  assert.equal(new Set(trimmedMulti.cuts.map((c) => c.clip_index)).size, 4);
+});
+
+test('Cobertura obligatoria: runPhaseBWithValidationRetry reintenta con clips faltantes y aplica inserción cronológica determinista si siguen faltando', async () => {
+  // 4 clips in chronological order [0, 1, 2, 3]:
+  // C1 (clip 0): spoken, included by Phase B
+  // C2 (clip 1): spoken, missed in attempt 1 & attempt 2 -> must be inserted deterministically between C1 and C3
+  // C3 (clip 2): spoken, included by Phase B
+  // C4 (clip 3): no speech, only blurry moment ('desenfocado') -> NOT required
+  const sentencesByClip = new Map([
+    [
+      0,
+      [
+        {
+          id: 'C1-F001',
+          clipIndex: 0,
+          start: 1.0,
+          end: 3.5,
+          text: 'Salimos hacia El Batán.',
+          words: [
+            { start: 1.0, end: 1.8, text: 'Salimos' },
+            { start: 1.9, end: 3.5, text: 'hacia El Batán.' },
+          ],
+        },
+      ],
+    ],
+    [
+      1,
+      [
+        {
+          id: 'C2-F001',
+          clipIndex: 1,
+          start: 0.8,
+          end: 2.5,
+          text: 'Recogemos a Carla en la esquina.',
+          words: [
+            { start: 0.8, end: 1.6, text: 'Recogemos' },
+            { start: 1.7, end: 2.5, text: 'a Carla.' },
+          ],
+        },
+        {
+          id: 'C2-F002',
+          clipIndex: 1,
+          start: 4.0,
+          end: 6.2,
+          text: '¡Por fin llegamos al túnel!',
+          words: [
+            { start: 4.0, end: 5.0, text: '¡Por fin' },
+            { start: 5.1, end: 6.2, text: 'al túnel!' },
+          ],
+        },
+      ],
+    ],
+    [
+      2,
+      [
+        {
+          id: 'C3-F001',
+          clipIndex: 2,
+          start: 0.5,
+          end: 3.0,
+          text: 'Terminamos en el bar celebrando.',
+          words: [
+            { start: 0.5, end: 1.5, text: 'Terminamos' },
+            { start: 1.6, end: 3.0, text: 'celebrando.' },
+          ],
+        },
+      ],
+    ],
+    [3, []],
+  ]);
+
+  const clipLogsByIndex = new Map([
+    [0, { lugar: 'coche', resumen: 'Salida desde casa', momentos: [], frases_destacadas: [{ id_frase: 'C1-F001', puntuacion: 8, por_que: 'inicio' }] }],
+    [1, { lugar: 'túnel', resumen: 'Recogida de Carla y túnel de El Batán', momentos: [], frases_destacadas: [{ id_frase: 'C2-F002', puntuacion: 9, por_que: 'mejor frase' }] }],
+    [2, { lugar: 'bar', resumen: 'Llegada al bar', momentos: [], frases_destacadas: [{ id_frase: 'C3-F001', puntuacion: 8, por_que: 'cierre' }] }],
+    [3, { lugar: 'suelo', resumen: 'Grabación accidental borrosa', momentos: [{ desde: 0, hasta: 3, tipo: 'visual', descripcion: 'borroso', energia: 1, calidad: 'desenfocado' }], frases_destacadas: [] }],
+  ]);
+
+  const clipDurations = [10, 12, 10, 4];
+  const ordenClips = [0, 1, 2, 3];
+  const feedbacks = [];
+
+  const result = await runPhaseBWithValidationRetry({
+    runPhaseB: async (feedback) => {
+      feedbacks.push(feedback);
+      return {
+        titulo: 'Paseo por El Batán',
+        etiqueta: 'VLOG',
+        gancho: 'Salimos hacia El Batán.',
+        historia: 'Crónica del día.',
+        segmentos: [
+          { tipo: 'frases', desde_frase: 'C1-F001', hasta_frase: 'C1-F001', funcion: 'gancho', motivo: 'Inicio' },
+          { tipo: 'frases', desde_frase: 'C3-F001', hasta_frase: 'C3-F001', funcion: 'cierre', motivo: 'Final' },
+        ],
+        guion_resultante: 'Salimos hacia El Batán.\nTerminamos en el bar celebrando.',
+      };
+    },
+    sentencesByClip,
+    clipDurations,
+    silenceTrimEnabled: true,
+    targetDurationSec: 60,
+    durationMode: 'libre',
+    coverageMode: 'todo',
+    suggestedMaxSec: 120,
+    ordenClips,
+    clipLogsByIndex,
+  });
+
+  // Retried once with exact missing clip feedback mentioning C2 and its Phase A resumen (NOT C4 which is desenfocado)
+  assert.equal(result.validationRetried, true);
+  assert.equal(feedbacks.length, 2);
+  assert.ok(
+    feedbacks[1].problemas.some(
+      (p) => p.includes('Faltan estos clips:') && p.includes('C2 (Recogida de Carla y túnel de El Batán)')
+    )
+  );
+  assert.equal(
+    feedbacks[1].problemas.some((p) => p.includes('C4')),
+    false
+  );
+
+  // Deterministic fallback inserted C2-F002 (highest scored) between gancho (clip 0) and cierre (clip 2)
+  assert.deepEqual(
+    result.converted.cortes.map((c) => c.clip_index),
+    [0, 1, 2]
+  );
+  const insertedCut = result.converted.cortes[1];
+  assert.equal(insertedCut.funcion, 'desarrollo');
+  assert.equal(insertedCut.motivo, 'Añadido para cubrir todos los clips');
+  assert.equal(insertedCut.texto, '¡Por fin llegamos al túnel!');
+  assert.ok(result.converted.validationNotes.some((n) => n.includes('clip C2')));
+});
+
+test('Deduplicación de cortes solapados (>50%): descarta el gancho duplicado y conserva el clímax con nota en revision.notas', () => {
+  const cutsWithDuplicateHook = [
+    { id: 'cut-001', clip_index: 2, start_sec: 10.0, end_sec: 14.0, funcion: 'gancho', puntuacion_interes: 9, texto: '¡Qué locura!' },
+    { id: 'cut-002', clip_index: 0, start_sec: 1.0, end_sec: 5.0, funcion: 'contexto', puntuacion_interes: 7, texto: 'Vamos saliendo' },
+    { id: 'cut-003', clip_index: 2, start_sec: 10.2, end_sec: 14.1, funcion: 'climax', puntuacion_interes: 9, texto: '¡Qué locura!' },
+  ];
+
+  const deduped = deduplicateOverlappingCuts(cutsWithDuplicateHook);
+  assert.deepEqual(
+    deduped.cuts.map((c) => c.id),
+    ['cut-002', 'cut-003']
+  );
+  assert.equal(deduped.removedCuts[0].id, 'cut-001');
+  assert.ok(deduped.notes[0].includes('duplicado cut-001'));
+  assert.ok(deduped.notes[0].includes('cut-003'));
+});
+
+test('Reubicación de overlays: reubica al corte hablado más cercano del mismo clip si desapareció la frase ancla y solo descarta si el clip no tiene hueco', () => {
+  const sentencesByClip = new Map([
+    [
+      0,
+      [
+        { id: 'C1-F001', clipIndex: 0, start: 1.0, end: 4.0, text: 'Frase eliminada' },
+        { id: 'C1-F002', clipIndex: 0, start: 6.0, end: 12.0, text: 'Frase conservada larga en el bosque' },
+      ],
+    ],
+    [
+      1,
+      [{ id: 'C2-F001', clipIndex: 1, start: 2.0, end: 5.0, text: 'Clip 2 eliminado entero' }],
+    ],
+  ]);
+
+  const cortes = [
+    { id: 'cut-001', clip_index: 0, start_sec: 6.0, end_sec: 12.0, funcion: 'desarrollo', motivo: 'Bosque', texto: 'Frase conservada larga en el bosque', words: [] },
+    { id: 'cut-002', clip_index: 2, start_sec: 0.0, end_sec: 5.0, funcion: 'cierre', motivo: 'Fin', texto: 'Adiós', words: [] },
+  ];
+
+  const mapped = mapPhaseBOverlaysToCuts({
+    rawOverlays: [
+      // Anchor C1-F001 was removed, but clip 0 still has cut-001 (6s) where a 2.5s overlay fits (< 70%)
+      { id: 'ov-relocate', anchor_frase: 'C1-F001', clip_index: 2, start_sec: 1.0, end_sec: 3.5, offset_sec: 0.5, motivo: 'Árboles', encuadreX: 0.5 },
+      // Anchor C2-F001 was removed and clip 1 has NO preserved spoken cuts -> must discard
+      { id: 'ov-discard', anchor_frase: 'C2-F001', clip_index: 2, start_sec: 1.0, end_sec: 3.0, offset_sec: 0.0, motivo: 'Sin hueco', encuadreX: 0.5 },
+    ],
+    cortes,
+    sentencesByClip,
+  });
+
+  assert.equal(mapped.mappedOverlays.length, 1);
+  assert.equal(mapped.mappedOverlays[0].id, 'ov-relocate');
+  assert.equal(mapped.mappedOverlays[0].anchorCutId, 'cut-001');
+  assert.ok(mapped.notes.some((n) => n.includes('Se reubicó 1 overlay') && n.includes('cut-001')));
+  assert.ok(mapped.notes.some((n) => n.includes('Se descartó 1 overlay') && n.includes('C2-F001')));
+});
+
+test('Prompts y esquema Fase B: incluye COBERTURA OBLIGATORIA, clips_descartados, regla anti-duplicados y prioridad de instrucción del usuario', () => {
+  assert.ok(PHASE_B_SCHEMA.properties.clips_descartados);
+  assert.ok(PHASE_B_WITH_OVERLAYS_SCHEMA.properties.clips_descartados);
+
+  const libreTodoPrompt = buildPhaseBSystemInstruction('agile_vlog', false, 'media', {
+    durationMode: 'libre',
+    coverageMode: 'todo',
+    suggestedMaxSec: 185,
+    customInstruction: 'Deja todas las conversaciones',
+  });
+  assert.ok(libreTodoPrompt.includes(PHASE_B_MANDATORY_COVERAGE_INSTRUCTION));
+  assert.ok(libreTodoPrompt.includes('entre 60 s y 185 s'));
+  assert.ok(libreTodoPrompt.includes('La instrucción del usuario prevalece también sobre la duración'));
+  assert.ok(libreTodoPrompt.includes('nunca la misma frase que el clímax'));
+
+  // Defaults for legacy manifests without durationMode/coverageMode
+  assert.equal(normalizeDurationMode(undefined), 'objetivo');
+  assert.equal(normalizeCoverageMode(undefined), 'principal');
+
+  // computeSuggestedMaxSec clamps usefulSpeechSec * 0.35 to [60, 300]
+  assert.equal(computeSuggestedMaxSec(new Map([[0, [{ start: 0, end: 40 }]]])), 60);
+  assert.equal(computeSuggestedMaxSec(new Map([[0, [{ start: 0, end: 400 }]]])), 140);
+  assert.equal(computeSuggestedMaxSec(new Map([[0, [{ start: 0, end: 2000 }]]])), 300);
+});
+
+test('Vocabulario de transcripción: clave de caché conserva formato legacy sin vocabulario, añade hash con vocabulario y transcribe.py genera initial_prompt + hotwords', () => {
+  // Without vocab: exact legacy cache filename
+  const legacyKey = buildTranscriptCacheFilename('file123', '2026-11-22T10:30:00.000Z');
+  const emptyVocabKey = buildTranscriptCacheFilename('file123', '2026-11-22T10:30:00.000Z', {
+    vocab: '   ',
+    whisperModel: 'small',
+  });
+  assert.equal(legacyKey, 'transcript_file123_2026-11-22T10_30_00_000Z.json');
+  assert.equal(emptyVocabKey, legacyKey);
+
+  // With vocab: appends 8-char SHA-256 hash; changes when vocab or model changes
+  const withVocabA = buildTranscriptCacheFilename('file123', '2026-11-22T10:30:00.000Z', {
+    vocab: 'Carla, Ñañi, Isa, El Batán',
+    whisperModel: 'small',
+  });
+  const withVocabSameNormalized = buildTranscriptCacheFilename('file123', '2026-11-22T10:30:00.000Z', {
+    vocab: ' Carla ,  Ñañi,Isa , El Batán ',
+    whisperModel: 'small',
+  });
+  const withVocabMedium = buildTranscriptCacheFilename('file123', '2026-11-22T10:30:00.000Z', {
+    vocab: 'Carla, Ñañi, Isa, El Batán',
+    whisperModel: 'medium',
+  });
+  assert.match(withVocabA, /^transcript_file123_2026-11-22T10_30_00_000Z_[0-9a-f]{8}\.json$/);
+  assert.equal(withVocabA, withVocabSameNormalized);
+  assert.notEqual(withVocabA, withVocabMedium);
+
+  // Verify worker/transcribe.py CLI --vocab & build_transcribe_kwargs via python3
+  const pyCheck = spawnSync(
+    'python3',
+    [
+      '-c',
+      `import json, sys; sys.path.insert(0, 'worker'); import transcribe; ` +
+        `a = transcribe.parse_args(['--in', 'a.wav', '--out', 'a.json', '--vocab', 'Carla, El Batán']); ` +
+        `kw_with = transcribe.build_transcribe_kwargs(a.lang, a.vocab); ` +
+        `kw_empty = transcribe.build_transcribe_kwargs('es', ''); ` +
+        `print(json.dumps({'vocab': a.vocab, 'with': kw_with, 'empty': kw_empty}, ensure_ascii=False))`,
+    ],
+    { encoding: 'utf8' }
+  );
+  assert.equal(pyCheck.status, 0, pyCheck.stderr || 'python3 check failed');
+  const parsedPy = JSON.parse(pyCheck.stdout.trim());
+  assert.equal(parsedPy.vocab, 'Carla, El Batán');
+  assert.equal(
+    parsedPy.with.initial_prompt,
+    'Conversación entre amigos en Tenerife. Nombres y lugares: Carla, El Batán.'
+  );
+  assert.equal(parsedPy.with.hotwords, 'Carla, El Batán');
+  assert.equal(parsedPy.empty.initial_prompt, undefined);
+  assert.equal(parsedPy.empty.hotwords, undefined);
+});
+
 
 

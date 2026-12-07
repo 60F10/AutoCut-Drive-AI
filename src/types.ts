@@ -22,6 +22,17 @@ export type ProcessEngineMode = 'auto' | 'pc' | 'cloud';
 
 export type BrollDensity = 'baja' | 'media' | 'alta';
 
+export type AnalyzeDurationMode = 'objetivo' | 'libre';
+
+export type AnalyzeCoverageMode = 'principal' | 'todo';
+
+export type AnalyzeDurationPresetChoice = 'preset' | 'medium_90' | 'long_180' | 'unlimited';
+
+export interface DiscardedClipInfo {
+  clip_index: number;
+  motivo: string;
+}
+
 export type SubtitleBackgroundBox = 'none' | 'box';
 
 export type SubtitleHighlightMode = 'none' | 'longest_word' | 'karaoke';
@@ -102,6 +113,7 @@ export interface AppSettings {
   brollSmoothPanEnabled: boolean;
   brollAmbientAudioEnabled: boolean;
   defaultSubtitleStyleId: string;
+  transcriptionVocabulary: string;
 }
 
 export interface DriveFileMeta {
@@ -181,6 +193,8 @@ export interface CloudEditPlan {
   revision: CloudPlanRevision;
   cortes: PlanCut[];
   overlays?: PlanOverlay[];
+  clipsDescartados?: DiscardedClipInfo[];
+  clips_descartados?: DiscardedClipInfo[];
 }
 
 export interface GeminiEditPlan {
@@ -196,6 +210,7 @@ export interface GeminiEditPlan {
   ordenClips?: number[];
   guionResultante?: string;
   revision?: CloudPlanRevision;
+  clipsDescartados?: DiscardedClipInfo[];
   analysisMode?: 'cloud' | 'fast';
 }
 
@@ -261,6 +276,9 @@ export interface QueueItem {
   analyzeJobProgress?: number;
   analyzeJobError?: string;
   analyzeJobCreatedAt?: string;
+  analyzeDurationMode?: AnalyzeDurationMode;
+  analyzeCoverageMode?: AnalyzeCoverageMode;
+  analyzeTargetDurationSec?: number;
   cloudWorkflowRunUrl?: string | null;
   completedAt?: number;
   lastUpdated: number;
@@ -374,6 +392,9 @@ export interface AnalyzeJobOptions {
   stylePreset: EditStylePreset;
   customInstruction?: string;
   targetDurationSec: number;
+  durationMode?: AnalyzeDurationMode;
+  coverageMode?: AnalyzeCoverageMode;
+  transcriptionVocabulary?: string;
   silenceTrimEnabled: boolean;
   subtitlesEnabled: boolean;
   voiceoverBrollEnabled?: boolean;

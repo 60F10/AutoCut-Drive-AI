@@ -9,8 +9,16 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { ActiveView, AppErrorBanner } from './types';
-import { parseHumanReadableApiError } from './utils/videoPipeline';
+import type {
+  ActiveView,
+  AnalyzeCoverageMode,
+  AnalyzeDurationPresetChoice,
+  AppErrorBanner,
+} from './types';
+import {
+  parseHumanReadableApiError,
+  resolveAnalyzeDurationChoice,
+} from './utils/videoPipeline';
 import {
   buildDiagnosticReport,
   copyTextWithFallback,
@@ -46,6 +54,10 @@ export default function App() {
   const [bannerError, setBannerError] = useState<AppErrorBanner | null>(null);
   const [bannerCopied, setBannerCopied] = useState(false);
   const [manualCopyReport, setManualCopyReport] = useState<string | null>(null);
+  const [queueAnalyzeDurationChoice, setQueueAnalyzeDurationChoice] =
+    useState<AnalyzeDurationPresetChoice>('preset');
+  const [queueAnalyzeCoverageMode, setQueueAnalyzeCoverageMode] =
+    useState<AnalyzeCoverageMode>('principal');
 
   const reportError = useCallback((error: string | AppErrorBanner | null) => {
     if (!error) {
@@ -209,6 +221,7 @@ export default function App() {
     brollDensity: settings.brollDensity,
     brollSmoothPanEnabled: settings.brollSmoothPanEnabled,
     brollAmbientAudioEnabled: settings.brollAmbientAudioEnabled,
+    transcriptionVocabulary: settings.transcriptionVocabulary,
     itemsRef: queue.itemsRef,
     setItems: queue.setItems,
     updateQueueItem: queue.updateQueueItem,
@@ -457,6 +470,10 @@ export default function App() {
               onChangeStylePreset={handleChangeStylePreset}
               customInstruction={customInstruction}
               onChangeCustomInstruction={setCustomInstruction}
+              analyzeDurationChoice={queueAnalyzeDurationChoice}
+              onChangeAnalyzeDurationChoice={setQueueAnalyzeDurationChoice}
+              analyzeCoverageMode={queueAnalyzeCoverageMode}
+              onChangeAnalyzeCoverageMode={setQueueAnalyzeCoverageMode}
               tiktokOptions={tiktokOptions}
               onChangeTikTokOptions={handleChangeTikTokOptions}
               exportQuality={settings.exportQuality}
@@ -469,7 +486,17 @@ export default function App() {
               folderId={settings.folderId}
               onScanFolder={queue.handleScanFolder}
               onProcessItem={queue.processSingleItem}
-              onCloudAnalyzeItem={(itemId) => void pcRender.sendItemToCloudAnalyze(itemId)}
+              onCloudAnalyzeItem={(itemId) => {
+                const resolved = resolveAnalyzeDurationChoice(
+                  queueAnalyzeDurationChoice,
+                  stylePreset
+                );
+                void pcRender.sendItemToCloudAnalyze(itemId, {
+                  durationMode: resolved.durationMode,
+                  coverageMode: queueAnalyzeCoverageMode,
+                  targetDurationSec: resolved.targetDurationSec,
+                });
+              }}
               onProcessAllPending={queue.handleProcessAllPending}
               onOpenStudio={openItemInStudio}
               onAddLocalFiles={queue.handleAddLocalFiles}
@@ -558,7 +585,9 @@ export default function App() {
               onSendToPc={(itemId, subtitleStyle) =>
                 void pcRender.sendItemToPc(itemId, subtitleStyle)
               }
-              onRedoStory={(itemId, instruction) => void pcRender.redoCloudStory(itemId, instruction)}
+              onRedoStory={(itemId, instruction, storyOptions) =>
+                void pcRender.redoCloudStory(itemId, instruction, storyOptions)
+              }
               onRetryCloudDispatch={(jobFileId) => void pcRender.retryCloudDispatch(jobFileId)}
               onFallbackPcJobToCloud={(jobFileId, kind) =>
                 void pcRender.fallbackPcJobToCloud(jobFileId, kind)
@@ -647,8 +676,14 @@ export default function App() {
         onChangeExportQuality={handleChangeExportQuality}
         onClose={() => queue.setMultiClipModalOpen(false)}
         onStartCombine={queue.handleStartMultiClipCombine}
-        onStartCloudAnalyze={(orderedIds, projectName, preset, instruction) =>
-          void pcRender.sendMultiClipToCloudAnalyze(orderedIds, projectName, preset, instruction)
+        onStartCloudAnalyze={(orderedIds, projectName, preset, instruction, storyOptions) =>
+          void pcRender.sendMultiClipToCloudAnalyze(
+            orderedIds,
+            projectName,
+            preset,
+            instruction,
+            storyOptions
+          )
         }
         cloudRenderConfigured={cloudRenderConfigured}
         resolvedTarget={pcRender.resolvedTarget}

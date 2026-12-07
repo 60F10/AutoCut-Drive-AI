@@ -663,14 +663,22 @@ async function processAnalyzeJob({ tokenManager, jobFileId, manifest, jobsFolder
         }
         return sourcePaths;
       },
-      getCachedTranscript: async (driveFileId, modifiedTime) => {
-        const cacheName = buildTranscriptCacheFilename(driveFileId, modifiedTime);
+      getCachedTranscript: async (driveFileId, modifiedTime, cacheOptions) => {
+        const cacheName = buildTranscriptCacheFilename(driveFileId, modifiedTime, {
+          whisperModel,
+          vocab: claimedManifest.options?.transcriptionVocabulary,
+          ...(cacheOptions || {}),
+        });
         const hit = await readCachedTranscriptFromDrive(tokenManager, cacheFolderId, cacheName);
         logSafe('INFO', 'transcript_cache_lookup', { jobId, cacheHit: Boolean(hit) });
         return hit;
       },
-      saveCachedTranscript: async (driveFileId, modifiedTime, transcriptObj) => {
-        const cacheName = buildTranscriptCacheFilename(driveFileId, modifiedTime);
+      saveCachedTranscript: async (driveFileId, modifiedTime, transcriptObj, cacheOptions) => {
+        const cacheName = buildTranscriptCacheFilename(driveFileId, modifiedTime, {
+          whisperModel,
+          vocab: claimedManifest.options?.transcriptionVocabulary,
+          ...(cacheOptions || {}),
+        });
         await writeCachedTranscriptToDrive(tokenManager, cacheFolderId, cacheName, transcriptObj);
       },
       patchManifest: (nextManifest) => patchJobManifest(tokenManager, jobFileId, nextManifest),
