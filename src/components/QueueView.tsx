@@ -1141,25 +1141,48 @@ export function QueueView({
                   )}
 
                   {item.stage === 'error' && item.errorMessage && (
-                    <p
-                      data-testid="queue-item-error"
-                      className="font-mono text-xs text-[#ff6ca9] pt-1 leading-relaxed break-words"
-                    >
-                      {(() => {
-                        const match = item.errorMessage.match(
-                          /^(\[(?:Drive|Extracción frames|Análisis IA|FFmpeg|GitHub)\])\s*(.*)$/i
-                        );
-                        if (!match) return item.errorMessage;
-                        return (
-                          <>
-                            <span className="mr-1.5 inline-block rounded-sm border border-[#ff2a85]/55 bg-[#ff2a85]/18 px-1.5 py-0.5 text-[10px] font-semibold text-[#ffd4e5]">
-                              {match[1]}
-                            </span>
-                            <span>{match[2]}</span>
-                          </>
-                        );
-                      })()}
-                    </p>
+                    <div className="pt-1 space-y-1.5">
+                      <p
+                        data-testid="queue-item-error"
+                        className="font-mono text-xs text-[#ff6ca9] leading-relaxed break-words"
+                      >
+                        {(() => {
+                          const match = item.errorMessage.match(
+                            /^(\[(?:Drive|Extracción frames|Análisis IA|FFmpeg|GitHub)\])\s*(.*)$/i
+                          );
+                          if (!match) return item.errorMessage;
+                          return (
+                            <>
+                              <span className="mr-1.5 inline-block rounded-sm border border-[#ff2a85]/55 bg-[#ff2a85]/18 px-1.5 py-0.5 text-[10px] font-semibold text-[#ffd4e5]">
+                                {match[1]}
+                              </span>
+                              <span>{match[2]}</span>
+                            </>
+                          );
+                        })()}
+                      </p>
+
+                      {item.errorMessage.includes('Saldo de prepago') && (
+                        <div
+                          data-testid="queue-item-billing-hint"
+                          className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border border-[#fcee0a]/30 bg-[#fcee0a]/[0.06] px-2.5 py-1.5 text-[11px] text-[#C8D7EC]"
+                        >
+                          <a
+                            href="https://aistudio.google.com/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            data-testid="queue-item-billing-link"
+                            className="inline-flex items-center gap-1 font-mono font-semibold text-[#00f0ff] underline decoration-[#00f0ff]/60 underline-offset-2 hover:text-[#7df9ff] transition-colors"
+                          >
+                            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            Abrir AI Studio Billing
+                          </a>
+                          <span>
+                            La transcripción ya está en caché: al reintentar no se repite Whisper.
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>

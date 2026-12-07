@@ -57,12 +57,15 @@ import {
   PHASE_B_SCHEMA,
   PHASE_B_WITH_OVERLAYS_SCHEMA,
   buildPhaseBSystemInstruction,
+  callGeminiGenerateContent,
   claimJobAtomically,
   computeSuggestedMaxSec,
   computeUncoveredClips,
   convertPlanSegmentsToCuts,
   deduplicateOverlappingCuts,
+  describeGeminiHttpError,
   enforceTargetDuration,
+  fetchWithRetry,
   fillUncoveredClipsDeterministically,
   formatSentencesForPrompt,
   mapPhaseBOverlaysToCuts,
@@ -74,6 +77,7 @@ import {
   sortClipsChronologically,
   splitTranscriptIntoSentences,
   splitWordsBySilencePauses,
+  uploadProxyToGeminiFilesApi,
   validateAndFilterOverlays,
 } from './analyze-core.mjs';
 
@@ -2647,6 +2651,171 @@ test('Vocabulario de transcripción: clave de caché conserva formato legacy sin
   assert.equal(parsedPy.with.hotwords, 'Carla, El Batán');
   assert.equal(parsedPy.empty.initial_prompt, undefined);
   assert.equal(parsedPy.empty.hotwords, undefined);
+});
+
+test('describeGeminiHttpError formatea 402, 403, 429, 404 y 500 con/sin JSON, recorta a 200 chars y nunca filtra key=', () => {
+  // 402 with JSON body
+  const err402Json = describeGeminiHttpError(
+    402,
+    JSON.stringify({ error: { code: 402, message: 'Prepaid credit exhausted for project' } })
+  );
+  assert.equal(
+    err402Json,
+    'Saldo de prepago de Gemini agotado. Recarga en AI Studio → Billing o usa una clave de un proyecto sin facturación. (Prepaid credit exhausted for project)'
+  );
+  // 402 without JSON body
+  assert.equal(
+    describeGeminiHttpError(402, 'Payment Required'),
+    'Saldo de prepago de Gemini agotado. Recarga en AI Studio → Billing o usa una clave de un proyecto sin facturación.'
+  );
+
+  // 403 with and without JSON
+  assert.equal(
+    describeGeminiHttpError(403, JSON.stringify({ error: { message: 'API key not valid' } })),
+    'La clave de Gemini no tiene permiso para esta operación (Files API o modelo). (API key not valid)'
+  );
+  assert.equal(
+    describeGeminiHttpError(403, ''),
+    'La clave de Gemini no tiene permiso para esta operación (Files API o modelo).'
+  );
+
+  // 429 with and without JSON
+  assert.equal(
+    describeGeminiHttpError(429, JSON.stringify({ error: { message: 'Quota exceeded for rpm' } })),
+    'Límite de uso de Gemini alcanzado. Espera unos minutos o cambia a un modelo Flash. (Quota exceeded for rpm)'
+  );
+  assert.equal(
+    describeGeminiHttpError(429, '<html>Too Many Requests</html>'),
+    'Límite de uso de Gemini alcanzado. Espera unos minutos o cambia a un modelo Flash.'
+  );
+
+  // 404 in generateContent (default) vs Files API
+  assert.equal(
+    describeGeminiHttpError(404, JSON.stringify({ error: { message: 'models/gemini-bad not found' } })),
+    'El modelo configurado no existe o no está disponible para esta clave. (models/gemini-bad not found)'
+  );
+  assert.equal(
+    describeGeminiHttpError(404, ''),
+    'El modelo configurado no existe o no está disponible para esta clave.'
+  );
+  assert.equal(
+    describeGeminiHttpError(404, JSON.stringify({ error: { message: 'File not found' } }), {
+      operation: 'files',
+    }),
+    'Error HTTP 404 de Gemini (File not found)'
+  );
+
+  // 500 with and without JSON
+  assert.equal(
+    describeGeminiHttpError(500, JSON.stringify({ error: { message: 'Internal error encountered.' } })),
+    'Error HTTP 500 de Gemini (Internal error encountered.)'
+  );
+  assert.equal(describeGeminiHttpError(500, 'Internal Server Error'), 'Error HTTP 500 de Gemini');
+
+  // Redacts URLs with key=, bare key= params, and AIza keys; caps excerpt at 200 chars
+  const longLeakyBody = JSON.stringify({
+    error: {
+      message:
+        'Request failed at https://generativelanguage.googleapis.com/v1beta/files?key=AIzaSySecretKey1234567890abcdef&alt=json with key=MY_SECRET_TOKEN and AIzaSyAnotherSecret9876543210xyz ' +
+        'x'.repeat(240),
+    },
+  });
+  const sanitized = describeGeminiHttpError(402, longLeakyBody);
+  assert.equal(sanitized.includes('key='), false, 'Output must never contain key=');
+  assert.equal(sanitized.includes('AIzaSy'), false, 'Output must never leak AIza keys');
+  assert.equal(sanitized.includes('MY_SECRET_TOKEN'), false, 'Output must never leak key values');
+  const parenMatch = sanitized.match(/\(([^()]+)\)$/);
+  assert.ok(parenMatch, 'Sanitized excerpt must be enclosed in parentheses');
+  assert.ok(parenMatch[1].length <= 200, `Excerpt exceeded 200 chars: ${parenMatch[1].length}`);
+});
+
+test('fetchWithRetry no reintenta 402, 403 ni 404 y el formato final en Files API y generateContent incluye motivo y (HTTP <status>)', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const status of [402, 403, 404]) {
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ error: { message: `Denied ${status}` } }), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const res = await fetchWithRetry('https://example.test/gemini', {}, [1, 1, 1]);
+      assert.equal(res.status, status);
+      assert.equal(calls, 1, `fetchWithRetry must NOT retry HTTP ${status}`);
+    }
+
+    // Verify callGeminiGenerateContent formats error as "[Análisis IA] <desc> (HTTP <status>)"
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'Insufficient prepaid balance' } }), {
+        status: 402,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    await assert.rejects(
+      () =>
+        callGeminiGenerateContent({
+          apiKey: 'fake-key',
+          model: 'gemini-3.8-flash',
+          parts: [{ text: 'hola' }],
+        }),
+      (err) => {
+        assert.equal(
+          err.message,
+          '[Análisis IA] Saldo de prepago de Gemini agotado. Recarga en AI Studio → Billing o usa una clave de un proyecto sin facturación. (Insufficient prepaid balance) (HTTP 402)'
+        );
+        return true;
+      }
+    );
+
+    // Verify uploadProxyToGeminiFilesApi deletes uploaded file if polling returns 402
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autocut-gemini-402-'));
+    const proxyPath = path.join(tmpDir, 'proxy.mp4');
+    await fs.writeFile(proxyPath, Buffer.from('fake-mp4-bytes'));
+    const deletedUrls = [];
+    let step = 0;
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === 'DELETE') {
+        deletedUrls.push(String(url));
+        return new Response('', { status: 200 });
+      }
+      step += 1;
+      if (step === 1) {
+        return new Response('', {
+          status: 200,
+          headers: { 'x-goog-upload-url': 'https://example.test/upload-session' },
+        });
+      }
+      if (step === 2) {
+        return new Response(
+          JSON.stringify({
+            file: { name: 'files/abc123', uri: 'https://example.test/files/abc123', state: 'PROCESSING' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ error: { message: 'Billing disabled on poll' } }),
+        { status: 402, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    try {
+      await assert.rejects(
+        () => uploadProxyToGeminiFilesApi('fake-key', proxyPath, 'clip_01'),
+        (err) => {
+          assert.match(err.message, /^\[Análisis IA\] Saldo de prepago de Gemini agotado\..*\(Billing disabled on poll\) \(HTTP 402\)$/);
+          return true;
+        }
+      );
+      assert.equal(deletedUrls.length, 1, 'Uploaded Gemini file must be deleted on 402 poll failure');
+      assert.match(deletedUrls[0], /\/v1beta\/files\/abc123$/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 

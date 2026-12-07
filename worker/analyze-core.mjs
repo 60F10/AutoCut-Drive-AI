@@ -566,6 +566,67 @@ export async function fetchWithRetry(url, init = {}, retryDelaysMs = RETRY_DELAY
   throw lastError || new Error('Error de red al conectar con Gemini.');
 }
 
+function sanitizeGeminiErrorMessage(rawMessage) {
+  if (typeof rawMessage !== 'string') return '';
+  let cleaned = rawMessage
+    // Remove full URLs containing a key= query param
+    .replace(/https?:\/\/[^\s"'`<>()]*[?&]key=[^\s"'`<>()&]+[^\s"'`<>()]*/gi, '[URL omitida]')
+    // Remove any remaining key=<value> fragments so "key=" never leaks
+    .replace(/([?&]|\b)key\s*=\s*[^\s"'`<>()&,;]+/gi, '[clave omitida]')
+    // Redact Google API key tokens (AIza...)
+    .replace(/\bAIza[0-9A-Za-z_-]{15,}\b/g, '[clave omitida]')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length > 200) {
+    cleaned = `${cleaned.slice(0, 197).trimEnd()}...`;
+  }
+  return cleaned;
+}
+
+/**
+ * Formats an HTTP error from Gemini (Files API or generateContent) into a Spanish message
+ * with a sanitized, <=200-char excerpt of `error.message` when available.
+ */
+export function describeGeminiHttpError(status, bodyText = '', options = {}) {
+  const numericStatus = Number(status);
+  const operation = options?.operation || 'generateContent';
+
+  let baseDescription;
+  if (numericStatus === 402) {
+    baseDescription =
+      'Saldo de prepago de Gemini agotado. Recarga en AI Studio → Billing o usa una clave de un proyecto sin facturación.';
+  } else if (numericStatus === 403) {
+    baseDescription =
+      'La clave de Gemini no tiene permiso para esta operación (Files API o modelo).';
+  } else if (numericStatus === 429) {
+    baseDescription =
+      'Límite de uso de Gemini alcanzado. Espera unos minutos o cambia a un modelo Flash.';
+  } else if (numericStatus === 404 && operation !== 'files') {
+    baseDescription =
+      'El modelo configurado no existe o no está disponible para esta clave.';
+  } else {
+    baseDescription = `Error HTTP ${numericStatus} de Gemini`;
+  }
+
+  let originalMessage = '';
+  if (typeof bodyText === 'string' && bodyText.trim()) {
+    try {
+      const parsed = JSON.parse(bodyText);
+      if (typeof parsed?.error?.message === 'string') {
+        originalMessage = sanitizeGeminiErrorMessage(parsed.error.message);
+      }
+    } catch {
+      // Non-JSON error body: fall back to baseDescription only
+    }
+  }
+
+  if (originalMessage) {
+    return `${baseDescription} (${originalMessage})`;
+  }
+  return baseDescription;
+}
+
 /**
  * Uploads a proxy MP4 to Gemini Files API using the resumable protocol and waits for `state === "ACTIVE"`.
  */
@@ -591,7 +652,10 @@ export async function uploadProxyToGeminiFilesApi(apiKey, filePath, displayName 
   });
 
   if (!startRes.ok) {
-    throw new Error(`[Análisis IA] Error iniciando subida a Gemini Files API (HTTP ${startRes.status}).`);
+    const bodyText = await startRes.text().catch(() => '');
+    throw new Error(
+      `[Análisis IA] ${describeGeminiHttpError(startRes.status, bodyText, { operation: 'files' })} (HTTP ${startRes.status})`
+    );
   }
 
   const uploadUrl = startRes.headers.get('x-goog-upload-url');
@@ -612,7 +676,10 @@ export async function uploadProxyToGeminiFilesApi(apiKey, filePath, displayName 
   });
 
   if (!uploadRes.ok) {
-    throw new Error(`[Análisis IA] Error subiendo proxy a Gemini Files API (HTTP ${uploadRes.status}).`);
+    const bodyText = await uploadRes.text().catch(() => '');
+    throw new Error(
+      `[Análisis IA] ${describeGeminiHttpError(uploadRes.status, bodyText, { operation: 'files' })} (HTTP ${uploadRes.status})`
+    );
   }
 
   const uploadedData = await uploadRes.json();
@@ -625,27 +692,35 @@ export async function uploadProxyToGeminiFilesApi(apiKey, filePath, displayName 
     throw new Error('[Análisis IA] Respuesta incompleta de Gemini Files API al subir proxy.');
   }
 
-  // 3. Poll until state === ACTIVE (up to 4 minutes)
+  // 3. Poll until state === ACTIVE (up to 4 minutes). Clean up fileName if polling fails.
   const deadline = Date.now() + 4 * 60 * 1000;
-  while (state !== 'ACTIVE') {
-    if (state === 'FAILED') {
-      throw new Error('[Análisis IA] Gemini no pudo procesar el vídeo proxy (state=FAILED).');
+  try {
+    while (state !== 'ACTIVE') {
+      if (state === 'FAILED') {
+        throw new Error('[Análisis IA] Gemini no pudo procesar el vídeo proxy (state=FAILED).');
+      }
+      if (Date.now() > deadline) {
+        throw new Error('[Análisis IA] Tiempo de espera agotado esperando activación en Gemini Files API.');
+      }
+      await sleep(2500);
+      const pollRes = await fetchWithRetry(`${GEMINI_API_BASE}/v1beta/${fileName}`, {
+        method: 'GET',
+        headers: { 'x-goog-api-key': apiKey },
+      });
+      if (!pollRes.ok) {
+        const bodyText = await pollRes.text().catch(() => '');
+        throw new Error(
+          `[Análisis IA] ${describeGeminiHttpError(pollRes.status, bodyText, { operation: 'files' })} (HTTP ${pollRes.status})`
+        );
+      }
+      const pollData = await pollRes.json();
+      const polled = pollData?.file || pollData;
+      state = polled?.state || state;
+      if (polled?.uri) fileUri = polled.uri;
     }
-    if (Date.now() > deadline) {
-      throw new Error('[Análisis IA] Tiempo de espera agotado esperando activación en Gemini Files API.');
-    }
-    await sleep(2500);
-    const pollRes = await fetchWithRetry(`${GEMINI_API_BASE}/v1beta/${fileName}`, {
-      method: 'GET',
-      headers: { 'x-goog-api-key': apiKey },
-    });
-    if (!pollRes.ok) {
-      throw new Error(`[Análisis IA] Error consultando estado de archivo en Gemini (HTTP ${pollRes.status}).`);
-    }
-    const pollData = await pollRes.json();
-    const polled = pollData?.file || pollData;
-    state = polled?.state || state;
-    if (polled?.uri) fileUri = polled.uri;
+  } catch (err) {
+    await deleteGeminiUploadedFile(apiKey, fileName);
+    throw err;
   }
 
   return { name: fileName, uri: fileUri, mimeType: 'video/mp4' };
@@ -720,16 +795,10 @@ export async function callGeminiGenerateContent({
   });
 
   if (!res.ok) {
-    let reason = `HTTP ${res.status}`;
-    try {
-      const errJson = await res.json();
-      if (errJson?.error?.message) {
-        reason = `HTTP ${res.status}: ${String(errJson.error.message).slice(0, 180)}`;
-      }
-    } catch {
-      // ignore
-    }
-    throw new Error(`[Análisis IA] Error en Gemini (${cleanModel}): ${reason}`);
+    const bodyText = await res.text().catch(() => '');
+    throw new Error(
+      `[Análisis IA] ${describeGeminiHttpError(res.status, bodyText, { operation: 'generateContent' })} (HTTP ${res.status})`
+    );
   }
 
   const data = await res.json();
