@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import type {
   ExportQuality,
+  PcJobSyncEntry,
   PlanCutFunction,
   QueueItem,
   RenderJobTarget,
@@ -56,7 +57,10 @@ import {
   remapSubtitlesToFinalTimeline,
   shouldRecommendPcRender,
 } from '../utils/videoPipeline';
-import { canFallbackPcJobToCloud } from '../utils/remoteJobsSync';
+import {
+  canFallbackPcJobToCloud,
+  findActiveRenderJobForItem,
+} from '../utils/remoteJobsSync';
 
 interface StudioViewProps {
   items: QueueItem[];
@@ -98,6 +102,7 @@ interface StudioViewProps {
     target: RenderJobTarget;
     outputFileName: string;
   } | null;
+  pcJobs?: PcJobSyncEntry[];
   failedDispatchJobFileIds: Record<string, string>;
   retryingDispatchJobFileId: string | null;
   fallingBackJobFileId: string | null;
@@ -264,6 +269,7 @@ export function StudioView({
   sendingTarget,
   cloudUploadProgress,
   lastSentPcJob,
+  pcJobs = [],
   failedDispatchJobFileIds,
   retryingDispatchJobFileId,
   fallingBackJobFileId,
@@ -440,17 +446,38 @@ export function StudioView({
     sizeBytes: currentItem.sizeBytes,
     isMultiClip: currentItem.isMultiClip,
   });
+  const activeRenderJob = findActiveRenderJobForItem(
+    pcJobs,
+    currentItem.id,
+    currentItem.pcJobId
+  );
+  const hasActiveRenderJob =
+    Boolean(activeRenderJob) ||
+    currentItem.pcJobStatus === 'pending' ||
+    currentItem.pcJobStatus === 'processing';
   const activePcJobId =
+    activeRenderJob?.manifest.jobId ||
     (lastSentPcJob?.itemId === currentItem.id ? lastSentPcJob.jobId : undefined) ||
     currentItem.pcJobId;
   const activeJobFileId =
+    activeRenderJob?.jobFileId ||
     (lastSentPcJob?.itemId === currentItem.id ? lastSentPcJob.jobFileId : undefined) ||
     currentItem.pcJobFileId;
   const activePcTarget: RenderJobTarget =
+    activeRenderJob?.manifest.target ||
     (lastSentPcJob?.itemId === currentItem.id ? lastSentPcJob.target : undefined) ||
     currentItem.pcJobTarget ||
     'pc';
-  const activePcStatus = currentItem.pcJobStatus || (activePcJobId ? 'pending' : undefined);
+  const activePcStatus =
+    activeRenderJob?.manifest.status ||
+    currentItem.pcJobStatus ||
+    (activePcJobId ? 'pending' : undefined);
+  const activePcProgress = activeRenderJob?.manifest.progress ?? currentItem.pcJobProgress;
+  const activePcStage = activeRenderJob?.manifest.stage ?? currentItem.pcJobStage;
+  const activeRenderLabel =
+    activePcTarget === 'cloud'
+      ? 'Render en curso en la nube'
+      : 'Render en curso en el PC';
   const activeDispatchError = activeJobFileId ? failedDispatchJobFileIds[activeJobFileId] : undefined;
   const isSendingCloud = isSendingToPc && sendingTarget === 'cloud';
   const isSendingPc = isSendingToPc && sendingTarget === 'pc';
@@ -902,13 +929,16 @@ export function StudioView({
                 data-testid="studio-render-cloud-btn"
                 onClick={() => onRenderRemote(currentItem.id, activeSubtitleStyle)}
                 disabled={
+                  hasActiveRenderJob ||
                   (resolvedTarget === 'cloud' && !cloudRenderConfigured) ||
                   isSendingToPc ||
                   enabledCuts.length === 0 ||
                   !canUploadToDrive
                 }
                 title={
-                  resolvedTarget === 'cloud' && !cloudRenderConfigured
+                  hasActiveRenderJob
+                    ? `${activeRenderLabel}. Espera a que termine antes de enviar otro render.`
+                    : resolvedTarget === 'cloud' && !cloudRenderConfigured
                     ? 'Enciende tu PC o configura GITHUB_DISPATCH_TOKEN y GITHUB_REPO en Secrets (ver Ajustes)'
                     : !canUploadToDrive
                     ? 'Conecta Google Drive y configura tu carpeta en Ajustes para lanzar el render remoto'
@@ -918,7 +948,12 @@ export function StudioView({
                 }
                 className="cyber-btn-primary flex min-h-[46px] w-full items-center justify-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold disabled:opacity-45 transition-colors"
               >
-                {resolvedTarget === 'cloud' && !cloudRenderConfigured ? (
+                {hasActiveRenderJob ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                    <span>{activeRenderLabel}</span>
+                  </>
+                ) : resolvedTarget === 'cloud' && !cloudRenderConfigured ? (
                   <>
                     <Settings className="h-4 w-4 shrink-0" />
                     Configura el render en la nube (ver Ajustes)
@@ -997,11 +1032,22 @@ export function StudioView({
                     <span className="font-mono text-[#fcee0a]">
                       {formatPcJobStatusLabel(
                         activePcStatus,
-                        currentItem.pcJobProgress,
-                        activePcTarget
+                        activePcProgress,
+                        activePcTarget,
+                        activePcStage
                       )}
                     </span>
                   </div>
+                  {activePcStatus === 'processing' && (
+                    <div className="h-1.5 w-full overflow-hidden rounded-sm border border-[#fcee0a]/30 bg-[#0c0f1a]">
+                      <div
+                        className="h-full cyber-energy-bar transition-transform duration-200 origin-left"
+                        style={{
+                          transform: `scaleX(${Math.max(0.04, (activePcProgress ?? 5) / 100)})`,
+                        }}
+                      />
+                    </div>
+                  )}
                   <p className="font-mono text-[10px] text-[#8EA2BD] truncate">
                     job_{activePcJobId}.json → {targetOutputName}
                   </p>
@@ -1139,15 +1185,27 @@ export function StudioView({
                     type="button"
                     data-testid="studio-send-to-pc-btn"
                     onClick={() => onSendToPc(currentItem.id, activeSubtitleStyle)}
-                    disabled={isSendingToPc || enabledCuts.length === 0 || !canUploadToDrive}
-                    title={
+                    disabled={
+                      hasActiveRenderJob ||
+                      isSendingToPc ||
+                      enabledCuts.length === 0 ||
                       !canUploadToDrive
+                    }
+                    title={
+                      hasActiveRenderJob
+                        ? `${activeRenderLabel}. Espera a que termine antes de enviar otro render.`
+                        : !canUploadToDrive
                         ? 'Conecta Google Drive y configura tu carpeta en Ajustes para enviar el manifiesto a _AutoCut_Jobs'
                         : 'Sube el JSON de cortes a _AutoCut_Jobs para tu worker de Windows'
                     }
                     className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-md border border-[#00f0ff]/50 bg-[#00f0ff]/12 px-3 py-2 text-xs font-semibold text-[#EEF5FF] hover:bg-[#00f0ff]/20 hover:border-[#00f0ff] disabled:opacity-45 transition-colors"
                   >
-                    {isSendingPc ? (
+                    {hasActiveRenderJob ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin text-[#00f0ff] shrink-0" />
+                        {activeRenderLabel}
+                      </>
+                    ) : isSendingPc ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin text-[#00f0ff] shrink-0" />
                         Enviando trabajo al PC...
@@ -1165,11 +1223,25 @@ export function StudioView({
                       type="button"
                       data-testid="studio-force-cloud-btn"
                       onClick={() => onSendToCloud(currentItem.id, activeSubtitleStyle)}
-                      disabled={isSendingToPc || enabledCuts.length === 0 || !canUploadToDrive}
-                      title="Dispara el render directamente en GitHub Actions aunque el PC esté en línea"
+                      disabled={
+                        hasActiveRenderJob ||
+                        isSendingToPc ||
+                        enabledCuts.length === 0 ||
+                        !canUploadToDrive
+                      }
+                      title={
+                        hasActiveRenderJob
+                          ? `${activeRenderLabel}. Espera a que termine antes de enviar otro render.`
+                          : 'Dispara el render directamente en GitHub Actions aunque el PC esté en línea'
+                      }
                       className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-md border border-[#ff2a85]/45 bg-[#ff2a85]/10 px-3 py-2 text-xs font-semibold text-[#EEF5FF] hover:bg-[#ff2a85]/20 hover:border-[#ff2a85] disabled:opacity-45 transition-colors"
                     >
-                      {isSendingCloud ? (
+                      {hasActiveRenderJob ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin text-[#ff2a85] shrink-0" />
+                          {activeRenderLabel}
+                        </>
+                      ) : isSendingCloud ? (
                         <>
                           <Loader2 className="h-4 w-4 animate-spin text-[#ff2a85] shrink-0" />
                           Enviando a la nube...

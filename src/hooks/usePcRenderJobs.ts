@@ -41,6 +41,7 @@ import {
   uploadAnalyzeJobManifest,
   uploadRenderJobManifest,
   uploadSourceVideoResumable8MB,
+  withDriveAuthRetry,
 } from '../services/driveApi';
 import { getCachedDriveToken } from '../services/googleAuth';
 import {
@@ -57,6 +58,7 @@ import {
   BASE_REMOTE_POLL_INTERVAL_MS,
   RemoteJobsPoller,
   computeNextPollBackoffMs,
+  findActiveRenderJobForItem,
   hasActiveRemoteJobs,
   inspectStuckCloudJobs,
   isBackoffTriggerHttpStatus,
@@ -89,6 +91,8 @@ interface UsePcRenderJobsParams {
   onOpenStudio: (itemId: string) => void;
   onCloseMultiClipModal?: () => void;
   onClearCombineSelection?: () => void;
+  refreshDriveTokenSilently?: () => Promise<string | null>;
+  onReconnectDrive?: () => Promise<string | null>;
   clearAuthSession: () => void;
   onError: (error: string | AppErrorBanner | null) => void;
 }
@@ -141,6 +145,8 @@ export function usePcRenderJobs({
   onOpenStudio,
   onCloseMultiClipModal,
   onClearCombineSelection,
+  refreshDriveTokenSilently,
+  onReconnectDrive,
   clearAuthSession,
   onError,
 }: UsePcRenderJobsParams) {
@@ -163,6 +169,7 @@ export function usePcRenderJobs({
   const [downloadingOutputId, setDownloadingOutputId] = useState<string | null>(null);
   const [pcOutputPreviewUrls, setPcOutputPreviewUrls] = useState<Record<string, string>>({});
   const [pollIntervalMs, setPollIntervalMs] = useState<number>(BASE_REMOTE_POLL_INTERVAL_MS);
+  const [isAuthExpiredPaused, setIsAuthExpiredPaused] = useState<boolean>(false);
   const [isPageVisible, setIsPageVisible] = useState<boolean>(() =>
     typeof document === 'undefined' ? true : document.visibilityState === 'visible'
   );
@@ -182,15 +189,21 @@ export function usePcRenderJobs({
   const cloudWorkflowFailuresRef = useRef<Record<string, CloudWorkflowFailureRecord>>({});
   const pollIntervalMsRef = useRef<number>(BASE_REMOTE_POLL_INTERVAL_MS);
   const pollerRef = useRef<RemoteJobsPoller | null>(null);
-  const syncPcJobsRef = useRef<(silent?: boolean) => Promise<void>>(async () => {});
+  const syncPcJobsRef = useRef<(silent?: boolean, tokenOverride?: string) => Promise<void>>(
+    async () => {}
+  );
   const wasHiddenRef = useRef<boolean>(false);
   const isDriveConnectedRef = useRef<boolean>(isDriveConnected);
+  const isAuthExpiredPausedRef = useRef<boolean>(isAuthExpiredPaused);
+  const pcJobsRef = useRef<PcJobSyncEntry[]>(pcJobs);
   const trimmedFolderId = folderId.trim();
   const folderIdRef = useRef<string>(trimmedFolderId);
   const hasActivePcJobs = hasActiveRemoteJobs(pcJobs, analyzeJobs);
   const hasActivePcJobsRef = useRef<boolean>(hasActivePcJobs);
 
   isDriveConnectedRef.current = isDriveConnected;
+  isAuthExpiredPausedRef.current = isAuthExpiredPaused;
+  pcJobsRef.current = pcJobs;
   folderIdRef.current = trimmedFolderId;
   hasActivePcJobsRef.current = hasActivePcJobs;
   pollIntervalMsRef.current = pollIntervalMs;
@@ -219,6 +232,7 @@ export function usePcRenderJobs({
       if (
         wasHiddenRef.current &&
         isDriveConnectedRef.current &&
+        !isAuthExpiredPausedRef.current &&
         folderIdRef.current &&
         hasActivePcJobsRef.current
       ) {
@@ -348,8 +362,8 @@ export function usePcRenderJobs({
   );
 
   const syncPcJobs = useCallback(
-    async (silent = false) => {
-      const token = resolveDriveToken();
+    async (silent = false, tokenOverride?: string) => {
+      const token = tokenOverride || resolveDriveToken();
       if (!token || !folderId.trim()) {
         if (!silent) {
           onError({
@@ -366,8 +380,24 @@ export function usePcRenderJobs({
       setIsSyncingPcJobs(true);
 
       try {
-        const snapshot = await listPcRenderJobsAndOutputs(folderId.trim(), token);
+        const {
+          result: snapshot,
+          tokenRefreshed,
+          token: effectiveToken,
+        } = await withDriveAuthRetry(
+          token,
+          (activeToken) => listPcRenderJobsAndOutputs(folderId.trim(), activeToken),
+          refreshDriveTokenSilently
+        );
         const nowMs = Date.now();
+
+        if (tokenRefreshed) {
+          logInfo('Drive', 'Sesión renovada');
+        }
+        if (isAuthExpiredPausedRef.current) {
+          isAuthExpiredPausedRef.current = false;
+          setIsAuthExpiredPaused(false);
+        }
 
         // Reset backoff back to 15 s once Drive responds cleanly
         if (pollIntervalMsRef.current !== BASE_REMOTE_POLL_INTERVAL_MS) {
@@ -404,7 +434,8 @@ export function usePcRenderJobs({
 
         const currentItems = itemsRef.current;
 
-        // 1. Sync Render Jobs (`job_*.json`)
+        // 1. Sync Render Jobs (`job_*.json`) — sorted newest first; apply at most once per queue item
+        const syncedRenderItemIds = new Set<string>();
         for (const entry of effectiveJobs) {
           const { manifest, outputFile } = entry;
           const target: RenderJobTarget = manifest.target === 'cloud' ? 'cloud' : 'pc';
@@ -419,7 +450,7 @@ export function usePcRenderJobs({
           }
 
           if (target === 'cloud' && manifest.status === 'completed') {
-            void cleanupTempSourcesForJob(manifest, token);
+            void cleanupTempSourcesForJob(manifest, effectiveToken);
           }
 
           // Only auto-relaunch once if GitHub Actions had NO run at all after > 3 min
@@ -459,9 +490,15 @@ export function usePcRenderJobs({
               (it.pcJobId && it.pcJobId === manifest.jobId) ||
               (manifest.queueItemId && it.id === manifest.queueItemId)
           );
-          if (!matchingItem) continue;
+          if (!matchingItem || syncedRenderItemIds.has(matchingItem.id)) continue;
+          syncedRenderItemIds.add(matchingItem.id);
 
-          const statusLabel = formatPcJobStatusLabel(manifest.status, manifest.progress, target);
+          const statusLabel = formatPcJobStatusLabel(
+            manifest.status,
+            manifest.progress,
+            target,
+            manifest.stage
+          );
           const resolvedDriveId = outputFile?.id || manifest.outputDriveId;
           const resolvedWebViewLink = outputFile?.webViewLink || manifest.outputWebViewLink;
 
@@ -471,6 +508,7 @@ export function usePcRenderJobs({
             pcJobTarget: target,
             pcJobCreatedAt: manifest.createdAt,
             pcJobStatus: manifest.status,
+            pcJobStage: manifest.stage,
             pcJobProgress: manifest.progress,
             pcJobError: manifest.errorMessage,
             outputFileName: outputFile?.name || manifest.outputFileName || matchingItem.outputFileName,
@@ -487,6 +525,7 @@ export function usePcRenderJobs({
             const originLabel = target === 'cloud' ? 'Renderizado en la nube' : 'Renderizado en PC';
             patch.stage = 'completed';
             patch.progress = 100;
+            patch.pcJobStage = undefined;
             patch.completedAt = matchingItem.completedAt || Date.now();
             patch.cloudWorkflowRunUrl = undefined;
             patch.stageDetail = manifest.encoderUsed
@@ -502,7 +541,12 @@ export function usePcRenderJobs({
               patch.editedSizeBytes = Number(outputFile.size) || matchingItem.editedSizeBytes;
             }
           } else if (manifest.status === 'processing' || manifest.status === 'pending') {
-            patch.stageDetail = `${target === 'cloud' ? 'Nube' : 'PC'}: ${statusLabel}`;
+            patch.stage = 'rendering';
+            patch.progress =
+              manifest.status === 'processing'
+                ? Math.max(5, Math.min(99, Math.round(manifest.progress || 5)))
+                : 5;
+            patch.stageDetail = statusLabel;
             if ((manifest.progress ?? 0) > 5) {
               patch.cloudWorkflowRunUrl = undefined;
             }
@@ -735,7 +779,10 @@ export function usePcRenderJobs({
         }
       } catch (err) {
         if (err instanceof DriveAuthExpiredError) {
+          isAuthExpiredPausedRef.current = true;
+          setIsAuthExpiredPaused(true);
           clearAuthSession();
+          logWarn('Drive', 'Sondeo pausado por sesión caducada');
           if (!silent) {
             onError(formatPhaseError('Drive', err.message));
           }
@@ -768,6 +815,7 @@ export function usePcRenderJobs({
       setItems,
       updateQueueItem,
       onOpenStudio,
+      refreshDriveTokenSilently,
       clearAuthSession,
       onError,
       cleanupTempSourcesForJob,
@@ -1375,6 +1423,15 @@ export function usePcRenderJobs({
         return null;
       }
 
+      const existingActiveJob = findActiveRenderJobForItem(pcJobsRef.current, itemId, item.pcJobId);
+      if (existingActiveJob) {
+        logWarn('PC', 'Render duplicado bloqueado: ya existe un job activo', {
+          jobId: existingActiveJob.manifest.jobId,
+          queueItemId: itemId,
+        });
+        return null;
+      }
+
       if (item.source === 'demo') {
         logWarn('PC', 'Intento de envío a PC con vídeo de demostración');
       }
@@ -1443,15 +1500,18 @@ export function usePcRenderJobs({
         const uploaded = await uploadRenderJobManifest(folderId.trim(), manifest, token);
 
         updateQueueItem(itemId, {
+          stage: 'rendering',
+          progress: 5,
           pcJobId: manifest.jobId,
           pcJobFileId: uploaded.id,
           pcJobTarget: 'pc',
           pcJobCreatedAt: manifest.createdAt,
           pcJobStatus: 'pending',
+          pcJobStage: undefined,
           pcJobProgress: 0,
           pcJobError: undefined,
           outputFileName: manifest.outputFileName,
-          stageDetail: `Enviado a PC (_AutoCut_Jobs/${uploaded.name}) · En cola PC`,
+          stageDetail: 'En cola PC',
         });
 
         const newEntry: PcJobSyncEntry = {
@@ -1544,6 +1604,15 @@ export function usePcRenderJobs({
         return null;
       }
 
+      const existingActiveJob = findActiveRenderJobForItem(pcJobsRef.current, itemId, item.pcJobId);
+      if (existingActiveJob) {
+        logWarn('Nube', 'Render duplicado bloqueado: ya existe un job activo', {
+          jobId: existingActiveJob.manifest.jobId,
+          queueItemId: itemId,
+        });
+        return null;
+      }
+
       setSendingToPcId(itemId);
       setSendingTarget('cloud');
       setCloudUploadProgress(null);
@@ -1621,15 +1690,18 @@ export function usePcRenderJobs({
         });
 
         updateQueueItem(itemId, {
+          stage: 'rendering',
+          progress: 5,
           pcJobId: manifest.jobId,
           pcJobFileId: uploaded.id,
           pcJobTarget: 'cloud',
           pcJobCreatedAt: manifest.createdAt,
           pcJobStatus: 'pending',
+          pcJobStage: undefined,
           pcJobProgress: 0,
           pcJobError: undefined,
           outputFileName: manifest.outputFileName,
-          stageDetail: 'Nube: Enviando señal a GitHub Actions...',
+          stageDetail: 'Enviando señal a GitHub Actions...',
         });
 
         try {
@@ -2066,19 +2138,45 @@ export function usePcRenderJobs({
     [resolveDriveToken, clearAuthSession, onError]
   );
 
+  const reconnectDriveAndResumeSync = useCallback(async (): Promise<boolean> => {
+    if (!onReconnectDrive) return false;
+    const newToken = await onReconnectDrive();
+    if (!newToken) return false;
+
+    pollIntervalMsRef.current = BASE_REMOTE_POLL_INTERVAL_MS;
+    setPollIntervalMs(BASE_REMOTE_POLL_INTERVAL_MS);
+    isAuthExpiredPausedRef.current = false;
+    setIsAuthExpiredPaused(false);
+    logInfo('Drive', 'Sesión renovada');
+    await syncPcJobsRef.current(true, newToken);
+    return true;
+  }, [onReconnectDrive]);
+
   // Always keep latest syncPcJobs reference without re-triggering effects on re-renders
   syncPcJobsRef.current = syncPcJobs;
 
-  // Initial silent sync ONLY when Drive connection or folderId actually changes
+  // Initial silent sync ONLY when Drive connection or folderId actually changes.
+  // Also resumes immediately at BASE_REMOTE_POLL_INTERVAL_MS if the user reconnected via Sidebar/Settings.
   useEffect(() => {
     if (!isDriveConnected || !trimmedFolderId) return;
+    if (isAuthExpiredPausedRef.current) {
+      pollIntervalMsRef.current = BASE_REMOTE_POLL_INTERVAL_MS;
+      setPollIntervalMs(BASE_REMOTE_POLL_INTERVAL_MS);
+      isAuthExpiredPausedRef.current = false;
+      setIsAuthExpiredPaused(false);
+      logInfo('Drive', 'Sesión renovada');
+    }
     void syncPcJobsRef.current(true);
   }, [isDriveConnected, trimmedFolderId]);
 
   // Single active polling interval via RemoteJobsPoller ref + stable primitive deps.
-  // Polls ONLY while pending/processing jobs exist AND tab is visible; backs off on 429/5xx.
+  // Polls ONLY while pending/processing jobs exist, session is active, AND tab is visible; backs off on 429/5xx.
   const shouldPollRemoteJobs = Boolean(
-    isDriveConnected && trimmedFolderId && hasActivePcJobs && isPageVisible
+    isDriveConnected &&
+      trimmedFolderId &&
+      hasActivePcJobs &&
+      isPageVisible &&
+      !isAuthExpiredPaused
   );
 
   useEffect(() => {
@@ -2109,6 +2207,7 @@ export function usePcRenderJobs({
     resolvedTarget,
     isSyncingPcJobs,
     lastPcSyncTime,
+    isAuthExpiredPaused,
     sendingToPcId,
     sendingTarget,
     sendingAnalyzeId,
@@ -2129,6 +2228,7 @@ export function usePcRenderJobs({
     retryCloudDispatch,
     fallbackPcJobToCloud,
     syncPcJobs,
+    reconnectDriveAndResumeSync,
     downloadPcOutputVideo,
   };
 }

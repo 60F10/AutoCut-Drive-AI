@@ -11,6 +11,7 @@ import {
   STUCK_CLOUD_JOB_THRESHOLD_MS,
   canFallbackPcJobToCloud,
   computeNextPollBackoffMs,
+  findActiveRenderJobForItem,
   findMatchingWorkflowRun,
   hasActiveRemoteJobs,
   inspectStuckCloudJobs,
@@ -21,13 +22,17 @@ import {
   resolveProcessTarget,
   type CloudWorkflowFailureRecord,
 } from '../utils/remoteJobsSync';
+import { DriveAuthExpiredError, withDriveAuthRetry } from '../services/driveApi';
+import { formatPcJobStatusLabel } from '../utils/videoPipeline';
 
 function makeRenderJob(overrides: {
   jobId?: string;
   jobFileId?: string;
+  queueItemId?: string;
   target?: 'cloud' | 'pc';
   status?: 'pending' | 'processing' | 'completed' | 'error';
   progress?: number;
+  stage?: string;
   createdAt?: string;
 }): PcJobSyncEntry {
   const jobId = overrides.jobId ?? 'job_1';
@@ -39,8 +44,10 @@ function makeRenderJob(overrides: {
       kind: 'render',
       target: overrides.target ?? 'cloud',
       createdAt: overrides.createdAt ?? '2026-11-22T10:00:00.000Z',
+      queueItemId: overrides.queueItemId,
       status: overrides.status ?? 'pending',
       progress: overrides.progress ?? 0,
+      stage: overrides.stage,
       outputFileName: 'clip_EDITADO.mp4',
       sourceFiles: [{ name: 'clip.mp4', driveFileId: 'src_1234567890' }],
       cuts: [{ clipIndex: 0, start: 0, end: 5 }],
@@ -509,4 +516,236 @@ test('PC heartbeat detection (< 3 min), processEngine routing (auto/pc/cloud), a
     false
   );
 });
+
+test('withDriveAuthRetry silently refreshes token once on 401 and retries once without looping', async () => {
+  // Case A: 401 -> silent refresh succeeds -> retry succeeds with fresh token
+  let opCalls = 0;
+  let refreshCalls = 0;
+  const seenTokens: string[] = [];
+
+  const refreshed = await withDriveAuthRetry(
+    'expired-token',
+    async (token) => {
+      opCalls += 1;
+      seenTokens.push(token);
+      if (token === 'expired-token') {
+        throw new DriveAuthExpiredError('Buscar subcarpeta _AutoCut_Jobs: sesión expirada');
+      }
+      return { ok: true };
+    },
+    async () => {
+      refreshCalls += 1;
+      return 'fresh-token';
+    }
+  );
+
+  assert.equal(opCalls, 2);
+  assert.equal(refreshCalls, 1);
+  assert.deepEqual(seenTokens, ['expired-token', 'fresh-token']);
+  assert.equal(refreshed.tokenRefreshed, true);
+  assert.equal(refreshed.token, 'fresh-token');
+  assert.deepEqual(refreshed.result, { ok: true });
+
+  // Case B: 401 -> silent refresh fails (returns null) -> throws DriveAuthExpiredError without retry
+  let failOpCalls = 0;
+  let failRefreshCalls = 0;
+  await assert.rejects(
+    () =>
+      withDriveAuthRetry(
+        'expired-token',
+        async () => {
+          failOpCalls += 1;
+          throw new DriveAuthExpiredError('Buscar subcarpeta _AutoCut_Jobs: sesión expirada');
+        },
+        async () => {
+          failRefreshCalls += 1;
+          return null;
+        }
+      ),
+    DriveAuthExpiredError
+  );
+  assert.equal(failOpCalls, 1);
+  assert.equal(failRefreshCalls, 1);
+
+  // Case C: 401 -> refresh returns a token that also 401s -> throws after exactly 1 retry (2 total calls)
+  let double401Calls = 0;
+  let double401Refresh = 0;
+  await assert.rejects(
+    () =>
+      withDriveAuthRetry(
+        'expired-1',
+        async () => {
+          double401Calls += 1;
+          throw new DriveAuthExpiredError('Sesión caducada');
+        },
+        async () => {
+          double401Refresh += 1;
+          return 'expired-2';
+        }
+      ),
+    DriveAuthExpiredError
+  );
+  assert.equal(double401Calls, 2);
+  assert.equal(double401Refresh, 1);
+
+  // Case D: non-401 error does NOT invoke silent refresh
+  let nonAuthRefresh = 0;
+  await assert.rejects(
+    () =>
+      withDriveAuthRetry(
+        'valid-token',
+        async () => {
+          throw new Error('Network down');
+        },
+        async () => {
+          nonAuthRefresh += 1;
+          return 'unused-token';
+        }
+      ),
+    /Network down/
+  );
+  assert.equal(nonAuthRefresh, 0);
+});
+
+test('RemoteJobsPoller pauses when session expires and resumes at BASE_REMOTE_POLL_INTERVAL_MS after reconnect', () => {
+  let nextTimerId = 1;
+  const createdIntervals: Array<{ id: number; ms: number; fn: () => void }> = [];
+  const clearedIds: number[] = [];
+
+  const poller = new RemoteJobsPoller({
+    setInterval: (fn, ms) => {
+      const id = nextTimerId++;
+      createdIntervals.push({ id, ms, fn });
+      return id as unknown as ReturnType<typeof setInterval>;
+    },
+    clearInterval: (id) => {
+      clearedIds.push(id as unknown as number);
+    },
+    isDocumentVisible: () => true,
+  });
+
+  const activeJobs = [makeRenderJob({ target: 'pc', status: 'processing', progress: 72 })];
+
+  // Backed-off polling at 60 s
+  poller.update({
+    shouldPoll: hasActiveRemoteJobs(activeJobs, []),
+    intervalMs: 60_000,
+    onTick: () => {},
+  });
+  assert.equal(createdIntervals.length, 1);
+  assert.equal(createdIntervals[0].ms, 60_000);
+  assert.equal(poller.isActive, true);
+
+  // Session expires -> polling paused (shouldPoll becomes false)
+  poller.update({
+    shouldPoll: false,
+    intervalMs: 60_000,
+    onTick: () => {},
+  });
+  assert.deepEqual(clearedIds, [1]);
+  assert.equal(poller.isActive, false);
+
+  // User clicks "Reconectar" -> polling immediately resumes at BASE_REMOTE_POLL_INTERVAL_MS (15 s)
+  poller.update({
+    shouldPoll: hasActiveRemoteJobs(activeJobs, []),
+    intervalMs: BASE_REMOTE_POLL_INTERVAL_MS,
+    onTick: () => {},
+  });
+  assert.equal(createdIntervals.length, 2);
+  assert.equal(createdIntervals[1].ms, BASE_REMOTE_POLL_INTERVAL_MS);
+  assert.equal(poller.isActive, true);
+
+  poller.dispose();
+});
+
+test('findActiveRenderJobForItem blocks duplicate renders for pending/processing queueItemId and ignores completed/error', () => {
+  const jobs: PcJobSyncEntry[] = [
+    makeRenderJob({
+      jobId: 'job_completed_1',
+      queueItemId: 'item-done',
+      target: 'pc',
+      status: 'completed',
+      progress: 100,
+    }),
+    makeRenderJob({
+      jobId: 'job_error_1',
+      queueItemId: 'item-err',
+      target: 'pc',
+      status: 'error',
+      progress: 40,
+    }),
+    makeRenderJob({
+      jobId: 'job_pending_pc',
+      queueItemId: 'item-active-1',
+      target: 'pc',
+      status: 'pending',
+      progress: 0,
+    }),
+    makeRenderJob({
+      jobId: 'job_processing_pc',
+      queueItemId: 'item-active-2',
+      target: 'pc',
+      status: 'processing',
+      progress: 72,
+      stage: 'segment',
+    }),
+  ];
+
+  assert.equal(findActiveRenderJobForItem(jobs, 'item-done'), null);
+  assert.equal(findActiveRenderJobForItem(jobs, 'item-err'), null);
+  assert.equal(findActiveRenderJobForItem(jobs, 'item-other'), null);
+
+  const pendingMatch = findActiveRenderJobForItem(jobs, 'item-active-1');
+  assert.equal(pendingMatch?.manifest.jobId, 'job_pending_pc');
+
+  const processingMatch = findActiveRenderJobForItem(jobs, 'item-active-2');
+  assert.equal(processingMatch?.manifest.jobId, 'job_processing_pc');
+  assert.equal(processingMatch?.manifest.progress, 72);
+  assert.equal(processingMatch?.manifest.stage, 'segment');
+
+  // Fallback by jobId works when queueItemId is absent on legacy manifest
+  const legacyJob = makeRenderJob({
+    jobId: 'legacy_job_99',
+    target: 'pc',
+    status: 'processing',
+    progress: 50,
+  });
+  assert.equal(
+    findActiveRenderJobForItem([legacyJob], 'item-xyz', 'legacy_job_99')?.manifest.jobId,
+    'legacy_job_99'
+  );
+});
+
+test('formatPcJobStatusLabel renders stage and progress accurately while preserving legacy output', () => {
+  assert.equal(formatPcJobStatusLabel('pending', 0, 'pc'), 'En cola PC');
+  assert.equal(formatPcJobStatusLabel('pending', 0, 'cloud'), 'En cola nube');
+  assert.equal(formatPcJobStatusLabel('processing', 72, 'pc'), 'Renderizando en PC (72%)');
+  assert.equal(
+    formatPcJobStatusLabel('processing', 72, 'pc', 'segment'),
+    'Procesando cortes en PC (72%)'
+  );
+  assert.equal(
+    formatPcJobStatusLabel('processing', 80, 'pc', 'concat'),
+    'Uniendo segmentos (80%)'
+  );
+  assert.equal(
+    formatPcJobStatusLabel('processing', 84, 'pc', 'loudnorm_measure'),
+    'Normalizando audio (84%)'
+  );
+  assert.equal(
+    formatPcJobStatusLabel('processing', 86, 'pc', 'final_assembly'),
+    'Montaje final (86%)'
+  );
+  assert.equal(
+    formatPcJobStatusLabel('processing', 94, 'cloud', 'subida'),
+    'Subiendo MP4 final (94%)'
+  );
+  assert.equal(
+    formatPcJobStatusLabel('processing', 65, 'pc', 'Mezclando B-roll'),
+    'Mezclando B-roll (65%)'
+  );
+  assert.equal(formatPcJobStatusLabel('completed', 100, 'pc'), 'Completado');
+  assert.equal(formatPcJobStatusLabel('error', 40, 'pc'), 'Error');
+});
+
 

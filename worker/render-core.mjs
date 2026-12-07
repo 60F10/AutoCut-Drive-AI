@@ -1309,6 +1309,7 @@ export function buildFinalAssemblyFfmpegArgs({
   loudnormMeasurements = null,
   subtitleAssPath = null,
   fontsDir = null,
+  targetDurationSec = null,
 }) {
   const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', joinedPath, '-map', '0:v:0'];
 
@@ -1370,6 +1371,10 @@ export function buildFinalAssemblyFfmpegArgs({
       // Intermediate segments carry PCM audio, so the final pass always encodes AAC once.
       args.push('-c:a', 'aac', '-b:a', profile.audioBitrate, '-ar', '48000', '-ac', '2');
     }
+  }
+
+  if (Number.isFinite(targetDurationSec) && targetDurationSec > 0) {
+    args.push('-t', targetDurationSec.toFixed(3));
   }
 
   args.push('-movflags', '+faststart', outputPath);
@@ -1659,6 +1664,7 @@ export async function renderJob({
     loudnormMeasurements,
     subtitleAssPath: finalAssPath,
     fontsDir: effectiveFontsDir,
+    targetDurationSec: expectedTotalDurationSec,
   });
 
   const finalRes = await runProcess(ffmpegBin, finalArgs);

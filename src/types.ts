@@ -247,6 +247,7 @@ export interface QueueItem {
   pcJobFileId?: string;
   pcJobTarget?: RenderJobTarget;
   pcJobStatus?: RenderJobStatus;
+  pcJobStage?: string;
   pcJobProgress?: number;
   pcJobError?: string;
   pcJobCreatedAt?: string;
@@ -343,6 +344,7 @@ export interface RenderJobManifest {
   claimedBy?: RenderJobTarget;
   claimedAt?: string;
   status: RenderJobStatus;
+  stage?: string;
   progress: number;
   outputFileName: string;
   outputDriveId?: string;

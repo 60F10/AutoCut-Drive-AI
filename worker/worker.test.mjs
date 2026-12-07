@@ -2243,3 +2243,52 @@ test('fontsdir is appended to FFmpeg ass filter when custom font exists and fall
   }
 });
 
+test('buildFinalAssemblyFfmpegArgs appends -t before -movflags when targetDurationSec is positive finite and omits it otherwise', () => {
+  const baseParams = {
+    joinedPath: '/tmp/joined.mov',
+    outputPath: '/tmp/out.mp4',
+    profile: QUALITY_PROFILES['1080p'],
+    encoderCodec: 'libx264',
+    hasAudio: true,
+    normalizeAudio: true,
+  };
+
+  // 1. -c:v copy variant with targetDurationSec: 56.3333
+  const copyWithTarget = buildFinalAssemblyFfmpegArgs({
+    ...baseParams,
+    targetDurationSec: 56.3333,
+  });
+  assert.equal(copyWithTarget[copyWithTarget.indexOf('-c:v') + 1], 'copy');
+  const copyTIdx = copyWithTarget.indexOf('-t');
+  const copyMovflagsIdx = copyWithTarget.indexOf('-movflags');
+  assert.ok(copyTIdx > 0, 'copy variant must include -t');
+  assert.equal(copyWithTarget[copyTIdx + 1], '56.333');
+  assert.equal(copyMovflagsIdx, copyTIdx + 2, '-t <dur> must appear right before -movflags +faststart');
+  assert.equal(copyWithTarget[copyMovflagsIdx + 1], '+faststart');
+
+  // 2. ASS burn-in variant with targetDurationSec: 56.3333
+  const assWithTarget = buildFinalAssemblyFfmpegArgs({
+    ...baseParams,
+    subtitleAssPath: '/tmp/subs.ass',
+    targetDurationSec: 56.3333,
+  });
+  assert.ok(assWithTarget.includes('-vf'), 'ASS variant must include -vf');
+  const assTIdx = assWithTarget.indexOf('-t');
+  const assMovflagsIdx = assWithTarget.indexOf('-movflags');
+  assert.ok(assTIdx > 0, 'ASS variant must include -t');
+  assert.equal(assWithTarget[assTIdx + 1], '56.333');
+  assert.equal(assMovflagsIdx, assTIdx + 2, '-t <dur> must appear right before -movflags +faststart');
+  assert.equal(assWithTarget[assMovflagsIdx + 1], '+faststart');
+
+  // 3. Without targetDurationSec -> no -t flag in either variant
+  const copyWithoutTarget = buildFinalAssemblyFfmpegArgs(baseParams);
+  assert.equal(copyWithoutTarget.includes('-t'), false);
+
+  const assWithoutTarget = buildFinalAssemblyFfmpegArgs({
+    ...baseParams,
+    subtitleAssPath: '/tmp/subs.ass',
+  });
+  assert.equal(assWithoutTarget.includes('-t'), false);
+});
+
+

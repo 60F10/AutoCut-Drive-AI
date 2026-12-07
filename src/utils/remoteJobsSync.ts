@@ -281,6 +281,31 @@ export function hasActiveRemoteJobs(
   );
 }
 
+/**
+ * Finds an active (`pending` or `processing`) render job (`job_*.json`) matching the given `queueItemId`
+ * (or optional `fallbackJobId`). Used to prevent duplicate render submissions for the same plan.
+ */
+export function findActiveRenderJobForItem(
+  pcJobs: PcJobSyncEntry[],
+  queueItemId?: string | null,
+  fallbackJobId?: string | null
+): PcJobSyncEntry | null {
+  if (!Array.isArray(pcJobs) || pcJobs.length === 0) return null;
+  const safeQueueId = typeof queueItemId === 'string' && queueItemId.trim() ? queueItemId.trim() : null;
+  const safeJobId = typeof fallbackJobId === 'string' && fallbackJobId.trim() ? fallbackJobId.trim() : null;
+  if (!safeQueueId && !safeJobId) return null;
+
+  return (
+    pcJobs.find((entry) => {
+      const status = entry?.manifest?.status;
+      if (status !== 'pending' && status !== 'processing') return false;
+      if (safeQueueId && entry.manifest.queueItemId === safeQueueId) return true;
+      if (safeJobId && entry.manifest.jobId === safeJobId) return true;
+      return false;
+    }) ?? null
+  );
+}
+
 export interface PollerTimerHost {
   setInterval: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
   clearInterval: (id: ReturnType<typeof setInterval>) => void;

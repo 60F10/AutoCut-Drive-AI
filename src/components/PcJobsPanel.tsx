@@ -40,6 +40,9 @@ interface PcJobsPanelProps {
   onRetryCloudDispatch?: (jobFileId: string) => void;
   onFallbackPcJobToCloud?: (jobFileId: string, kind: 'render' | 'analyze') => void;
   onGoToSettings?: () => void;
+  isDriveAuthExpired?: boolean;
+  isReconnectingDrive?: boolean;
+  onReconnectDrive?: () => void;
 }
 
 export function PcJobsPanel({
@@ -62,6 +65,9 @@ export function PcJobsPanel({
   onRetryCloudDispatch,
   onFallbackPcJobToCloud,
   onGoToSettings,
+  isDriveAuthExpired = false,
+  isReconnectingDrive = false,
+  onReconnectDrive,
 }: PcJobsPanelProps) {
   const canSync = Boolean(isDriveConnected && folderId.trim());
 
@@ -138,7 +144,22 @@ export function PcJobsPanel({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {canSync ? (
+          {isDriveAuthExpired && onReconnectDrive ? (
+            <button
+              type="button"
+              data-testid="pc-jobs-reconnect-drive-btn"
+              onClick={onReconnectDrive}
+              disabled={isReconnectingDrive}
+              className="cyber-btn-primary inline-flex h-9 items-center gap-1.5 px-3.5 font-mono text-xs font-semibold disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              {isReconnectingDrive ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {isReconnectingDrive ? 'Reconectando...' : 'Reconectar'}
+            </button>
+          ) : canSync ? (
             <button
               type="button"
               data-testid="sync-pc-jobs-btn"
@@ -164,9 +185,11 @@ export function PcJobsPanel({
         </div>
       </div>
 
-      {!canSync ? (
+      {!canSync && !(isDriveAuthExpired && (visibleJobs.length > 0 || unmatchedOutputs.length > 0)) ? (
         <p className="rounded-sm border border-[#00f0ff]/15 bg-[#05060a]/80 px-3.5 py-2.5 text-xs text-[#8EA2BD]">
-          Conecta tu cuenta de Google Drive y configura tu carpeta de trabajo para enviar renders en la nube o a tu PC y descargar el MP4 final aquí.
+          {isDriveAuthExpired
+            ? 'Sesión de Google Drive caducada. Pulsa "Reconectar" para reanudar la sincronización de trabajos remotos.'
+            : 'Conecta tu cuenta de Google Drive y configura tu carpeta de trabajo para enviar renders en la nube o a tu PC y descargar el MP4 final aquí.'}
         </p>
       ) : visibleJobs.length === 0 && unmatchedOutputs.length === 0 ? (
         <p className="rounded-sm border border-[#00f0ff]/15 bg-[#05060a]/80 px-3.5 py-2.5 text-xs text-[#8EA2BD]">
@@ -182,7 +205,8 @@ export function PcJobsPanel({
             const statusText = formatPcJobStatusLabel(
               manifest.status,
               manifest.progress,
-              manifest.target
+              manifest.target,
+              manifest.stage
             );
             const resolvedOutputFile: DriveFileMeta | undefined =
               outputFile ||

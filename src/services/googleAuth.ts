@@ -3,6 +3,7 @@ import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
+  reauthenticateWithPopup,
   signInWithPopup,
   type User,
 } from 'firebase/auth';
@@ -62,8 +63,59 @@ export async function signInWithGoogleDrive(): Promise<AuthSession> {
   }
 }
 
+const SILENT_REFRESH_TIMEOUT_MS = 6_000;
+
+/**
+ * Attempts a single silent OAuth token refresh for Google Drive using `prompt: 'none'`.
+ * Returns null cleanly if no user is signed in, the browser blocks popups, or interaction is required.
+ */
+export async function tryRefreshDriveTokenSilently(): Promise<AuthSession | null> {
+  if (isSigningIn) return null;
+  const currentUser = auth.currentUser;
+  if (!currentUser) return null;
+
+  const silentProvider = new GoogleAuthProvider();
+  for (const scope of DRIVE_SCOPES) {
+    silentProvider.addScope(scope);
+  }
+  silentProvider.setCustomParameters({
+    prompt: 'none',
+    ...(currentUser.email ? { login_hint: currentUser.email } : {}),
+  });
+
+  isSigningIn = true;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      reauthenticateWithPopup(currentUser, silentProvider),
+      new Promise<null>((resolve) => {
+        timeoutId = setTimeout(() => resolve(null), SILENT_REFRESH_TIMEOUT_MS);
+      }),
+    ]);
+
+    if (!result) return null;
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) return null;
+
+    cachedAccessToken = credential.accessToken;
+    return {
+      user: result.user,
+      accessToken: cachedAccessToken,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    isSigningIn = false;
+  }
+}
+
 export function getCachedDriveToken(): string | null {
   return cachedAccessToken;
+}
+
+export function clearCachedDriveToken(): void {
+  cachedAccessToken = null;
 }
 
 export async function signOutGoogleDrive(): Promise<void> {

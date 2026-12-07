@@ -101,6 +101,9 @@ interface QueueViewProps {
   onDownloadPcOutput: (outputFile: DriveFileMeta, triggerSave?: boolean) => void;
   onRetryCloudDispatch: (jobFileId: string) => void;
   onFallbackPcJobToCloud: (jobFileId: string, kind: 'render' | 'analyze') => void;
+  isDriveAuthExpired?: boolean;
+  isReconnectingDrive?: boolean;
+  onReconnectDrive?: () => void;
 }
 
 const STAGE_ORDER: QueueStage[] = [
@@ -187,6 +190,9 @@ export function QueueView({
   onDownloadPcOutput,
   onRetryCloudDispatch,
   onFallbackPcJobToCloud,
+  isDriveAuthExpired = false,
+  isReconnectingDrive = false,
+  onReconnectDrive,
 }: QueueViewProps) {
   const [filter, setFilter] = useState<StatusFilter>('all');
   const [query, setQuery] = useState('');
@@ -264,6 +270,42 @@ export function QueueView({
 
   return (
     <div className={`space-y-5 sm:space-y-6 ${selectedIds.length >= 2 ? 'pb-24' : ''}`}>
+      {/* Google Drive Expired Session Banner (paused remote polling) */}
+      {isDriveAuthExpired && (
+        <div
+          role="alert"
+          data-testid="queue-drive-auth-expired-banner"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-[#ff2a85]/55 bg-[#ff2a85]/12 px-4 py-3.5 text-xs text-[#ffd4e5] shadow-[0_0_20px_rgba(255,42,133,0.16)]"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0 text-[#ff2a85] mt-0.5" />
+            <div className="min-w-0 space-y-0.5">
+              <p className="font-display text-sm font-semibold text-white">
+                Sesión de Google Drive caducada
+              </p>
+              <p className="text-xs text-[#ffb3d1] leading-relaxed">
+                El sondeo de trabajos remotos se ha pausado. Reconecta tu cuenta para reanudar la sincronización al instante.
+              </p>
+            </div>
+          </div>
+          {onReconnectDrive && (
+            <button
+              type="button"
+              data-testid="queue-reconnect-drive-btn"
+              onClick={onReconnectDrive}
+              disabled={isReconnectingDrive}
+              className="cyber-btn-primary inline-flex h-9 items-center justify-center gap-1.5 px-4 text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              {isReconnectingDrive ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {isReconnectingDrive ? 'Reconectando...' : 'Reconectar'}
+            </button>
+          )}
+        </div>
+      )}
       {/* Mobile Thumb-Safe Primary Action Strip (moved out of top status bar area) */}
       <section
         aria-label="Acciones rápidas móviles"
@@ -364,6 +406,9 @@ export function QueueView({
         onRetryCloudDispatch={onRetryCloudDispatch}
         onFallbackPcJobToCloud={onFallbackPcJobToCloud}
         onGoToSettings={onGoToSettings}
+        isDriveAuthExpired={isDriveAuthExpired}
+        isReconnectingDrive={isReconnectingDrive}
+        onReconnectDrive={onReconnectDrive}
       />
 
       {/* Discreet non-blocking > 200 MB RAM warning for mobile FFmpeg.wasm */}
@@ -584,6 +629,20 @@ export function QueueView({
           {filteredItems.map((item) => {
             const stageIdx = STAGE_ORDER.indexOf(item.stage);
             const active = isActiveStage(item.stage);
+            const isRemoteRendering =
+              item.pcJobStatus === 'pending' || item.pcJobStatus === 'processing';
+            const remoteRenderLabel = item.pcJobStatus
+              ? formatPcJobStatusLabel(
+                  item.pcJobStatus,
+                  item.pcJobProgress,
+                  item.pcJobTarget,
+                  item.pcJobStage
+                )
+              : '';
+            const remoteRenderPercent = Math.max(
+              0,
+              Math.min(100, Math.round(item.pcJobProgress ?? item.progress ?? 0))
+            );
             const isRemovable = item.stage === 'pending' || item.stage === 'error';
             const canSelectForCombine = !item.isMultiClip && !active;
             const isSelected = selectedSet.has(item.id);
@@ -766,18 +825,21 @@ export function QueueView({
                       {item.pcJobStatus && (
                         <div className="flex flex-wrap items-center gap-2">
                           <p
+                            data-testid={`queue-render-status-${item.id}`}
                             className={`inline-flex items-center gap-1.5 rounded-sm border px-2 py-0.5 font-mono text-[11px] font-semibold ${
                               item.pcJobStatus === 'error'
                                 ? 'border-[#ff2a85]/45 bg-[#ff2a85]/12 text-[#ff85b8]'
-                                : 'border-[#00f0ff]/30 bg-[#00f0ff]/10 text-[#00f0ff]'
+                                : item.pcJobStatus === 'processing' && item.pcJobTarget === 'cloud'
+                                ? 'border-[#fcee0a]/45 bg-[#fcee0a]/10 text-[#fcee0a]'
+                                : 'border-[#00f0ff]/45 bg-[#00f0ff]/10 text-[#00f0ff]'
                             }`}
                           >
-                            {item.pcJobTarget === 'cloud' ? 'Nube' : 'PC'}:{' '}
-                            {formatPcJobStatusLabel(
-                              item.pcJobStatus,
-                              item.pcJobProgress,
-                              item.pcJobTarget
+                            {item.pcJobTarget === 'cloud' ? (
+                              <Cloud className="h-3 w-3 shrink-0" />
+                            ) : (
+                              <Monitor className="h-3 w-3 shrink-0" />
                             )}
+                            {item.pcJobTarget === 'cloud' ? 'Nube' : 'PC'}: {remoteRenderLabel}
                           </p>
                           {item.pcJobFileId &&
                             item.pcJobTarget !== 'cloud' &&
@@ -1017,17 +1079,27 @@ export function QueueView({
                     })}
                   </div>
 
-                  {active && item.stage !== 'review' && (
+                  {((active && item.stage !== 'review') || isRemoteRendering) && (
                     <>
                       <div className="flex items-center justify-between gap-3 pt-1">
-                        <p className="text-xs text-[#C8D7EC] truncate">
+                        <p
+                          data-testid={`queue-progress-label-${item.id}`}
+                          className="text-xs text-[#C8D7EC] truncate"
+                        >
                           {sendingAnalyzeId === item.id && cloudUploadProgress
                             ? cloudUploadProgress.message
+                            : isRemoteRendering
+                            ? remoteRenderLabel
                             : item.stageDetail || STAGE_LABELS[item.stage]}
                         </p>
-                        <span className="font-mono text-xs font-semibold tabular-nums text-[#fcee0a] shrink-0">
+                        <span
+                          data-testid={`queue-progress-percent-${item.id}`}
+                          className="font-mono text-xs font-semibold tabular-nums text-[#fcee0a] shrink-0"
+                        >
                           {sendingAnalyzeId === item.id && cloudUploadProgress
                             ? cloudUploadProgress.percent
+                            : isRemoteRendering
+                            ? remoteRenderPercent
                             : item.progress}
                           %
                         </span>
@@ -1040,6 +1112,8 @@ export function QueueView({
                               0.03,
                               (sendingAnalyzeId === item.id && cloudUploadProgress
                                 ? cloudUploadProgress.percent
+                                : isRemoteRendering
+                                ? remoteRenderPercent
                                 : item.progress) / 100
                             )})`,
                           }}

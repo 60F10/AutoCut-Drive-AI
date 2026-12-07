@@ -40,6 +40,39 @@ async function assertDriveOk(res: Response, operation: string): Promise<void> {
   }
 }
 
+/**
+ * Runs a Google Drive operation and, on HTTP 401 (`DriveAuthExpiredError`), attempts a single
+ * silent token refresh and retries the operation once with the renewed token.
+ */
+export async function withDriveAuthRetry<T>(
+  initialToken: string,
+  operation: (token: string) => Promise<T>,
+  refreshTokenSilently?: () => Promise<string | null>
+): Promise<{ result: T; tokenRefreshed: boolean; token: string }> {
+  try {
+    const result = await operation(initialToken);
+    return { result, tokenRefreshed: false, token: initialToken };
+  } catch (err) {
+    if (!(err instanceof DriveAuthExpiredError) || !refreshTokenSilently) {
+      throw err;
+    }
+
+    let refreshedToken: string | null = null;
+    try {
+      refreshedToken = await refreshTokenSilently();
+    } catch {
+      refreshedToken = null;
+    }
+
+    if (!refreshedToken || !refreshedToken.trim()) {
+      throw err;
+    }
+
+    const result = await operation(refreshedToken);
+    return { result, tokenRefreshed: true, token: refreshedToken };
+  }
+}
+
 export async function listDriveFolderFiles(
   folderId: string,
   accessToken: string
@@ -661,6 +694,9 @@ export async function listPcRenderJobsAndOutputs(
               },
             }
           );
+          if (res.status === 401) {
+            await assertDriveOk(res, 'Leer estado del worker PC');
+          }
           if (!res.ok) return null;
           const parsed = (await res.json()) as Partial<import('../types').PcWorkerStatus>;
           if (parsed && typeof parsed === 'object' && typeof parsed.lastSeen === 'string') {
@@ -676,7 +712,8 @@ export async function listPcRenderJobsAndOutputs(
             };
           }
           return null;
-        } catch {
+        } catch (err) {
+          if (err instanceof DriveAuthExpiredError) throw err;
           // Ignore temporarily half-synced _worker_status.json
           return null;
         }
@@ -695,6 +732,9 @@ export async function listPcRenderJobsAndOutputs(
             },
           }
         );
+        if (res.status === 401) {
+          await assertDriveOk(res, 'Leer manifiesto de render');
+        }
         if (!res.ok) return;
         const parsed = (await res.json()) as import('../types').RenderJobManifest;
         if (!parsed || typeof parsed !== 'object' || !parsed.jobId || !parsed.status) return;
@@ -719,7 +759,8 @@ export async function listPcRenderJobsAndOutputs(
           modifiedTime: file.modifiedTime,
           outputFile: matchedOutput,
         });
-      } catch {
+      } catch (err) {
+        if (err instanceof DriveAuthExpiredError) throw err;
         // Ignore temporarily half-synced or unreadable JSON files
       }
     }),
@@ -733,6 +774,9 @@ export async function listPcRenderJobsAndOutputs(
             },
           }
         );
+        if (res.status === 401) {
+          await assertDriveOk(res, 'Leer manifiesto de análisis');
+        }
         if (!res.ok) return;
         const parsed = (await res.json()) as import('../types').AnalyzeJobManifest;
         if (
@@ -751,7 +795,8 @@ export async function listPcRenderJobsAndOutputs(
           jobFileName: file.name,
           modifiedTime: file.modifiedTime,
         });
-      } catch {
+      } catch (err) {
+        if (err instanceof DriveAuthExpiredError) throw err;
         // Ignore temporarily half-synced or unreadable JSON files
       }
     }),

@@ -1305,15 +1305,46 @@ export function shouldRecommendPcRender(input: {
 export function formatPcJobStatusLabel(
   status: RenderJobStatus,
   progress = 0,
-  target?: import('../types').RenderJobTarget
+  target?: import('../types').RenderJobTarget,
+  stage?: string
 ): string {
   const pct = Math.max(0, Math.min(100, Math.round(Number(progress) || 0)));
   const isCloud = target === 'cloud';
   switch (status) {
     case 'pending':
       return isCloud ? 'En cola nube' : 'En cola PC';
-    case 'processing':
+    case 'processing': {
+      const normalizedStage = typeof stage === 'string' ? stage.trim().toLowerCase() : '';
+      if (normalizedStage) {
+        switch (normalizedStage) {
+          case 'descarga':
+          case 'download':
+            return isCloud
+              ? `Descargando clips en la nube (${pct}%)`
+              : `Cargando clips en PC (${pct}%)`;
+          case 'segment':
+          case 'segment_done':
+          case 'segments':
+            return isCloud
+              ? `Procesando cortes en la nube (${pct}%)`
+              : `Procesando cortes en PC (${pct}%)`;
+          case 'concat':
+            return `Uniendo segmentos (${pct}%)`;
+          case 'loudnorm_measure':
+          case 'loudnorm':
+            return `Normalizando audio (${pct}%)`;
+          case 'final_assembly':
+          case 'assembly':
+            return `Montaje final (${pct}%)`;
+          case 'subida':
+          case 'upload':
+            return `Subiendo MP4 final (${pct}%)`;
+          default:
+            return `${stage!.trim()} (${pct}%)`;
+        }
+      }
       return isCloud ? `Renderizando en la nube (${pct}%)` : `Renderizando en PC (${pct}%)`;
+    }
     case 'completed':
       return 'Completado';
     case 'error':

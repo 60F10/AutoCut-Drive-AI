@@ -118,6 +118,7 @@ export default function App() {
     isDriveConnected,
     handleGoogleLogin,
     handleGoogleLogout,
+    refreshDriveTokenSilently,
     clearAuthSession,
   } = useGoogleDriveAuth({ onError: reportError });
 
@@ -214,6 +215,8 @@ export default function App() {
     onOpenStudio: openItemInStudio,
     onCloseMultiClipModal: closeMultiClipModal,
     onClearCombineSelection: clearCombineSelection,
+    refreshDriveTokenSilently,
+    onReconnectDrive: handleGoogleLogin,
     clearAuthSession,
     onError: reportError,
   });
@@ -288,7 +291,7 @@ export default function App() {
         queueCounts={queue.queueCounts}
         user={user}
         isLoggingIn={isLoggingIn}
-        onGoogleLogin={handleGoogleLogin}
+        onGoogleLogin={() => void handleGoogleLogin()}
         onGoogleLogout={handleGoogleLogout}
       />
 
@@ -494,6 +497,9 @@ export default function App() {
               onFallbackPcJobToCloud={(jobFileId, kind) =>
                 void pcRender.fallbackPcJobToCloud(jobFileId, kind)
               }
+              isDriveAuthExpired={pcRender.isAuthExpiredPaused}
+              isReconnectingDrive={isLoggingIn}
+              onReconnectDrive={() => void pcRender.reconnectDriveAndResumeSync()}
             />
           )}
 
@@ -565,6 +571,7 @@ export default function App() {
               sendingTarget={pcRender.sendingTarget}
               cloudUploadProgress={pcRender.cloudUploadProgress}
               lastSentPcJob={pcRender.lastSentPcJob}
+              pcJobs={pcRender.pcJobs}
               failedDispatchJobFileIds={pcRender.failedDispatchJobFileIds}
               retryingDispatchJobFileId={pcRender.retryingDispatchJobFileId}
               fallingBackJobFileId={pcRender.fallingBackJobFileId}
@@ -591,7 +598,7 @@ export default function App() {
               onResetSettings={resetSettings}
               user={user}
               isLoggingIn={isLoggingIn}
-              onGoogleLogin={handleGoogleLogin}
+              onGoogleLogin={() => void handleGoogleLogin()}
               onGoogleLogout={handleGoogleLogout}
               geminiConfigured={geminiConfigured}
               cloudRenderConfigured={cloudRenderConfigured}
