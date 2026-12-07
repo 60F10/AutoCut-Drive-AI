@@ -29,7 +29,7 @@ import type {
 import {
   DEFAULT_SUBTITLE_STYLE,
   normalizeSubtitleStyleProfile,
-} from './subtitleStyles';
+} from './subtitleStyles.ts';
 
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm']);
 const EDITED_MARKER = '_EDITADO';
