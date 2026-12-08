@@ -663,6 +663,57 @@ async function processAnalyzeJob({ tokenManager, jobFileId, manifest, jobsFolder
         }
         return sourcePaths;
       },
+      prepareImagePaths: async ({ manifest: current, workDir: dir }) => {
+        const images = Array.isArray(current.imageFiles) ? current.imageFiles : [];
+        if (images.length === 0) return [];
+        const rawDir = path.join(dir, 'raw_images');
+        await fsp.mkdir(rawDir, { recursive: true });
+        const resolved = [];
+        for (let i = 0; i < images.length; i += 1) {
+          const img = images[i];
+          const imgName = String(img?.name || `foto_${i}`);
+          if (!img?.driveFileId || typeof img.driveFileId !== 'string') {
+            resolved.push({
+              index: i,
+              name: imgName,
+              driveFileId: img?.driveFileId,
+              modifiedTime: img?.modifiedTime,
+              path: null,
+              error: 'falta driveFileId en el manifiesto',
+            });
+            continue;
+          }
+          const ext = path.extname(imgName).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
+          const localPath = path.join(rawDir, `image_${String(i).padStart(3, '0')}${ext}`);
+          try {
+            const dlStats = await streamDownloadDriveFile(tokenManager, img.driveFileId, localPath);
+            resolved.push({
+              index: i,
+              name: imgName,
+              driveFileId: img.driveFileId,
+              modifiedTime: img.modifiedTime,
+              path: localPath,
+            });
+            logSafe('INFO', 'analyze_image_downloaded', {
+              jobId,
+              photoIndex: i,
+              mb: dlStats.mb,
+              sec: dlStats.sec,
+              http: dlStats.http,
+            });
+          } catch (err) {
+            resolved.push({
+              index: i,
+              name: imgName,
+              driveFileId: img.driveFileId,
+              modifiedTime: img.modifiedTime,
+              path: null,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+        return resolved;
+      },
       getCachedTranscript: async (driveFileId, modifiedTime, cacheOptions) => {
         const cacheName = buildTranscriptCacheFilename(driveFileId, modifiedTime, {
           whisperModel,

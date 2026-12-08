@@ -15,6 +15,7 @@
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { prepareProjectImages } from './image-core.mjs';
 import {
   fileHasAudioStream,
   resolveFfprobeBin,
@@ -42,6 +43,18 @@ const SILENCE_SUBCUT_MARGIN_SEC = 0.08;
 const MIN_SUBCUT_DURATION_SEC = 0.35;
 const RECURSO_MIN_SEC = 1.0;
 const RECURSO_MAX_SEC = 4.0;
+
+export const PHOTO_CUT_MIN_SEC = 1.5;
+export const PHOTO_CUT_MAX_SEC = 3.0;
+export const PHOTO_OVERLAY_MIN_SEC = 1.5;
+export const PHOTO_OVERLAY_MAX_SEC = 4.0;
+export const PHASE_A_PHOTOS_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+const VALID_PHOTO_QUALITIES = new Set(['ok', 'movida', 'oscura', 'desenfocada']);
+const VALID_PHOTO_USAGES = new Set(['overlay', 'plano', 'ambos', 'descartar']);
+
+function isPhotoCut(cut) {
+  return Boolean(cut && Number.isInteger(cut.imageIndex) && cut.imageIndex >= 0);
+}
 
 export const OVERLAY_MIN_SEC = 1.5;
 export const OVERLAY_MAX_SEC = 5.0;
@@ -864,6 +877,34 @@ const PHASE_A_WITH_RECURSOS_SCHEMA = {
   required: [...PHASE_A_SCHEMA.required, 'recursos'],
 };
 
+export const PHASE_A_PHOTOS_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    fotos: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          foto_index: { type: 'INTEGER' },
+          descripcion: { type: 'STRING' },
+          lugar: { type: 'STRING' },
+          calidad: {
+            type: 'STRING',
+            enum: ['ok', 'movida', 'oscura', 'desenfocada'],
+          },
+          encuadreX: { type: 'NUMBER' },
+          uso_sugerido: {
+            type: 'STRING',
+            enum: ['overlay', 'plano', 'ambos', 'descartar'],
+          },
+        },
+        required: ['foto_index', 'descripcion', 'lugar', 'calidad', 'encuadreX', 'uso_sugerido'],
+      },
+    },
+  },
+  required: ['fotos'],
+};
+
 export const PHASE_B_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -876,20 +917,22 @@ export const PHASE_B_SCHEMA = {
       items: {
         type: 'OBJECT',
         properties: {
-          tipo: { type: 'STRING', enum: ['frases', 'recurso'] },
+          tipo: { type: 'STRING', enum: ['frases', 'recurso', 'foto'] },
           desde_frase: {
             type: 'STRING',
             description:
-              'ID de frase existente en la transcripción con formato exacto C{clip}-F{nnn} (ej. C1-F004), o vacío solo si funcion es "recurso".',
+              'ID de frase existente en la transcripción con formato exacto C{clip}-F{nnn} (ej. C1-F004), o vacío solo si funcion es "recurso" o tipo es "foto".',
           },
           hasta_frase: {
             type: 'STRING',
             description:
-              'ID de frase existente del mismo clip con formato exacto C{clip}-F{nnn} (>= desde_frase), o vacío solo si funcion es "recurso".',
+              'ID de frase existente del mismo clip con formato exacto C{clip}-F{nnn} (>= desde_frase), o vacío solo si funcion es "recurso" o tipo es "foto".',
           },
           clip_index: { type: 'INTEGER' },
           desde: { type: 'NUMBER' },
           hasta: { type: 'NUMBER' },
+          foto_index: { type: 'INTEGER' },
+          duracion_sec: { type: 'NUMBER' },
           funcion: {
             type: 'STRING',
             enum: ['gancho', 'contexto', 'desarrollo', 'climax', 'remate', 'cierre', 'recurso'],
@@ -932,11 +975,13 @@ export const PHASE_B_WITH_OVERLAYS_SCHEMA = {
           clip_index: { type: 'INTEGER' },
           start_sec: { type: 'NUMBER' },
           end_sec: { type: 'NUMBER' },
+          foto_index: { type: 'INTEGER' },
+          duracion_sec: { type: 'NUMBER' },
           offset_sec: { type: 'NUMBER' },
           motivo: { type: 'STRING' },
           encuadreX: { type: 'NUMBER' },
         },
-        required: ['anchor_frase', 'clip_index', 'start_sec', 'end_sec', 'motivo', 'encuadreX'],
+        required: ['anchor_frase', 'motivo'],
       },
     },
   },
@@ -995,6 +1040,146 @@ REGLA ESTRICTA: NO inventes frases ni IDs. Referencia únicamente IDs presentes 
   });
 }
 
+// ---------- Phase A (Photos): Single-Call Project Photo Inventory ----------
+
+export async function runPhaseAPhotoInventory({
+  apiKey,
+  model,
+  preparedImages,
+  workDir,
+  pythonBin = process.env.AUTOCUT_PYTHON_BIN || 'python3',
+  env,
+  prepareImagesFn = prepareProjectImages,
+  generateContentFn = callGeminiGenerateContent,
+}) {
+  const validImages = (Array.isArray(preparedImages) ? preparedImages : []).filter(
+    (img) => img && img.ok && img.aiPath && Number.isInteger(img.index) && img.index >= 0
+  );
+  if (validImages.length === 0) {
+    return [];
+  }
+
+  let activeImages = validImages;
+  let totalAiBytes = 0;
+  for (const img of activeImages) {
+    try {
+      const stat = await fsp.stat(img.aiPath);
+      totalAiBytes += Number(stat.size) || 0;
+    } catch {
+      // Missing file handled below when reading
+    }
+  }
+
+  if (totalAiBytes > PHASE_A_PHOTOS_MAX_TOTAL_BYTES && workDir && typeof prepareImagesFn === 'function') {
+    const downscaled = await prepareImagesFn({
+      imagePaths: validImages.map((img) => ({
+        index: img.index,
+        path: img.sourcePath || img.renderPath || img.aiPath,
+        name: img.name,
+        driveFileId: img.driveFileId,
+        modifiedTime: img.modifiedTime,
+      })),
+      workDir,
+      pythonBin,
+      aiMaxEdge: 768,
+      aiOnly: true,
+      env,
+    });
+    const byIndex = new Map(
+      (Array.isArray(downscaled) ? downscaled : [])
+        .filter((item) => item && item.ok && item.aiPath)
+        .map((item) => [item.index, item])
+    );
+    activeImages = validImages.map((img) => {
+      const updated = byIndex.get(img.index);
+      return updated ? { ...img, aiPath: updated.aiPath } : img;
+    });
+  }
+
+  const parts = [];
+  const validIndexSet = new Set();
+  for (const img of activeImages) {
+    let buffer;
+    try {
+      buffer = await fsp.readFile(img.aiPath);
+    } catch {
+      continue;
+    }
+    validIndexSet.add(img.index);
+    parts.push({ text: `Foto F${img.index} (${img.orientation || 'cuadrada'})` });
+    parts.push({
+      inlineData: {
+        mimeType: 'image/jpeg',
+        data: buffer.toString('base64'),
+      },
+    });
+  }
+
+  if (validIndexSet.size === 0) {
+    return [];
+  }
+
+  const prompt = `Analiza todas las fotos del proyecto mostradas arriba y devuelve su inventario en español en \`fotos[]\`.
+Para cada foto incluye exactamente su \`foto_index\` (entero 0-based correspondiente a Foto F{n}):
+- \`descripcion\`: qué muestra concretamente la foto (objeto, resultado final, detalle, persona, escena).
+- \`lugar\`: ubicación/escenario visible (ej. "cocina", "terraza", "calle", "mesa").
+- \`calidad\`: "ok", "movida", "oscura" o "desenfocada".
+- \`encuadreX\`: número entre 0 y 1 indicando el centro horizontal del motivo principal para recorte vertical 9:16 (0.5 si es vertical o está centrado).
+- \`uso_sugerido\`:
+  - "overlay": buena para mostrarse sobre la voz mientras alguien habla.
+  - "plano": buena como plano independiente breve (resultado final, detalle clave o lugar).
+  - "ambos": sirve tanto como overlay como plano independiente.
+  - "descartar": si está movida, oscura, desenfocada o no aporta valor visual.
+
+REGLA ESTRICTA: Devuelve únicamente entradas con \`foto_index\` presentes arriba (F${Array.from(validIndexSet).join(', F')}).`;
+
+  parts.push({ text: prompt });
+
+  const rawResult = await generateContentFn({
+    apiKey,
+    model,
+    systemInstruction:
+      'Eres director de fotografía y editor de vídeo vertical. Catalogas fotos de proyecto con precisión visual, criterio de encuadre 9:16 y utilidad narrativa sin inventar índices.',
+    parts,
+    responseSchema: PHASE_A_PHOTOS_SCHEMA,
+    mediaResolution: 'MEDIA_RESOLUTION_LOW',
+  });
+
+  const rawFotos = Array.isArray(rawResult?.fotos) ? rawResult.fotos : [];
+  const seen = new Set();
+  const normalized = [];
+
+  for (const entry of rawFotos) {
+    if (!entry || typeof entry !== 'object') continue;
+    const fotoIndex = Number(entry.foto_index);
+    if (!Number.isInteger(fotoIndex) || !validIndexSet.has(fotoIndex) || seen.has(fotoIndex)) {
+      continue;
+    }
+    seen.add(fotoIndex);
+    const calidad = VALID_PHOTO_QUALITIES.has(entry.calidad) ? entry.calidad : 'ok';
+    const usoSugerido = VALID_PHOTO_USAGES.has(entry.uso_sugerido)
+      ? entry.uso_sugerido
+      : calidad === 'ok'
+      ? 'ambos'
+      : 'descartar';
+    const rawEncuadre = Number(entry.encuadreX);
+    const encuadreX = Number.isFinite(rawEncuadre)
+      ? round3(Math.max(0, Math.min(1, rawEncuadre)))
+      : 0.5;
+    normalized.push({
+      foto_index: fotoIndex,
+      descripcion: String(entry.descripcion || '').trim(),
+      lugar: String(entry.lugar || 'desconocido').trim(),
+      calidad,
+      encuadreX,
+      uso_sugerido: usoSugerido,
+    });
+  }
+
+  normalized.sort((a, b) => a.foto_index - b.foto_index);
+  return normalized;
+}
+
 // ---------- Phase B: Global Cohesive Story Script ----------
 
 export const PHASE_B_MANDATORY_COVERAGE_INSTRUCTION =
@@ -1014,6 +1199,7 @@ export function buildPhaseBSystemInstruction(
     Math.max(60, Math.min(300, Number(options?.suggestedMaxSec) || 120))
   );
   const hasCustomInstruction = Boolean(String(options?.customInstruction || '').trim());
+  const hasPhotos = Boolean(options?.hasPhotos);
 
   const durationRuleText =
     durationMode === 'libre'
@@ -1027,20 +1213,29 @@ export function buildPhaseBSystemInstruction(
   const coverageBlock =
     coverageMode === 'todo' ? `\n\n${PHASE_B_MANDATORY_COVERAGE_INSTRUCTION}` : '';
 
+  const photoSegmentInstruction = hasPhotos
+    ? `\n\nREGLA DE FOTOS DEL PROYECTO (segmento tipo "foto"): Puedes incluir segmentos con \`tipo: "foto"\`, \`foto_index\` (entero 0-based correspondiente a F{n}) y \`duracion_sec\` (entre 1.5 y 3.0 s). Úsalos SOLO cuando la foto aporte algo que no aporten los vídeos (resultado final, detalle importante, lugar). NUNCA uses una foto como primer segmento del vídeo (el gancho siempre empieza con cara o acción en vídeo). No uses fotos marcadas como "descartar" y usa cada foto como máximo una vez como plano independiente.`
+    : '';
+
+  const photoOverlayLine =
+    hasPhotos && voiceoverBrollEnabled
+      ? `\n- También puedes usar una foto del proyecto como overlay indicando \`foto_index\` y \`duracion_sec\` (1.5 a 4.0 s) en lugar de \`clip_index\`/\`start_sec\`/\`end_sec\`, siguiendo exactamente las mismas reglas de ancla, densidad, 70 %, sin solapes, nunca fotos "descartar" y máximo una vez como overlay por foto.`
+      : '';
+
   const brollInstruction = voiceoverBrollEnabled
     ? `\n\nREGLA DE VOZ SOBRE RECURSOS (overlays / B-roll): Mientras la persona habla a cámara, propón entradas en \`overlays[]\` cuando mencione o describa algo que aparezca en el inventario de planos recurso de cualquier clip (puedes reutilizar tramos visuales de clips que también aparezcan en el montaje normal). Requisitos estrictos de cada overlay:
 - \`anchor_frase\`: ID exacto \`C{clip}-F{nnn}\` de una frase hablada incluida en \`segmentos\`.
 - \`offset_sec\`: segundo dentro de esa frase/corte donde entra el recurso (>= 0). En cortes \`gancho\`, nunca pongas overlay en los primeros 1.5 s (se debe ver la cara al empezar).
 - \`clip_index\`, \`start_sec\`, \`end_sec\`: tramo del clip recurso con duración entre 1.5 y 5.0 s, que no supere el 70 % de la duración de la frase/corte ancla ni se solape con otros overlays.
 - Densidad objetivo "${normalizeBrollDensity(brollDensity)}": como máximo 1 overlay cada ${densitySec} s de vídeo final.
-- \`encuadreX\`: centro horizontal (0..1) del recorte 9:16 si el plano recurso es horizontal (0.5 si es vertical).`
+- \`encuadreX\`: centro horizontal (0..1) del recorte 9:16 si el plano recurso es horizontal (0.5 si es vertical).${photoOverlayLine}`
     : '';
 
   return `Eres editor de vídeo vertical para TikTok/Reels. Construye UNA historia con sentido a partir de todos los clips. Estructura: GANCHO (0-3 s, la frase o imagen más potente; puedes adelantar un momento posterior) → CONTEXTO (qué está pasando y adónde vamos) → DESARROLLO (lo mejor de lo que se cuenta, en orden cronológico) → CLÍMAX o momento más gracioso → REMATE/CIERRE. Reglas: usa frases completas, nunca cortes una frase a la mitad; una idea por corte; elimina repeticiones y divagaciones; los planos sin voz (\`recurso\`) duran 1-4 s y sirven de transición entre lugares; ${durationRuleText}; cada corte debe hacer avanzar la historia. Un ID de frase o tramo de un clip solo puede aparecer una vez en todo el guion; si el gancho adelanta un momento posterior, usa otra frase de ese momento o un recurso, nunca la misma frase que el clímax. Si la instrucción del usuario pide algo concreto, prevalece.${customDurationLine}
 
 ${presetText}${coverageBlock}
 
-REGLA DE IDENTIDAD: Para segmentos de tipo "frases", usa EXCLUSIVAMENTE IDs exactos (desde_frase y hasta_frase) de la lista de frases numeradas proporcionada, ambos pertenecientes al mismo clip y con hasta_frase >= desde_frase. Nunca inventes IDs. Para segmentos "recurso", indica clip_index (0-based), desde y hasta en segundos (1-4 s).${brollInstruction}`;
+REGLA DE IDENTIDAD: Para segmentos de tipo "frases", usa EXCLUSIVAMENTE IDs exactos (desde_frase y hasta_frase) de la lista de frases numeradas proporcionada, ambos pertenecientes al mismo clip y con hasta_frase >= desde_frase. Nunca inventes IDs. Para segmentos "recurso", indica clip_index (0-based), desde y hasta en segundos (1-4 s).${photoSegmentInstruction}${brollInstruction}`;
 }
 
 export async function runPhaseBGlobalScript({
@@ -1059,10 +1254,13 @@ export async function runPhaseBGlobalScript({
   revisionFeedback = null,
   voiceoverBrollEnabled = false,
   brollDensity = 'media',
+  photoInventory = [],
 }) {
   const normalizedDurationMode = normalizeDurationMode(durationMode, 'objetivo');
   const normalizedCoverageMode = normalizeCoverageMode(coverageMode, 'principal');
   const safeSuggestedMaxSec = Math.round(Math.max(60, Math.min(300, Number(suggestedMaxSec) || 120)));
+  const safePhotoInventory = Array.isArray(photoInventory) ? photoInventory : [];
+  const hasPhotos = safePhotoInventory.length > 0;
 
   const sections = orderedClipIndices.map((clipIdx, chronoPos) => {
     const log = clipLogsByIndex.get(clipIdx) || {};
@@ -1110,6 +1308,17 @@ Frases numeradas completas:
 ${formatSentencesForPrompt(sentences)}`;
   });
 
+  const photoInventoryBlock = hasPhotos
+    ? `\n\n=== FOTOS DEL PROYECTO ===\n${safePhotoInventory
+        .map(
+          (f) =>
+            `F${f.foto_index}: ${f.descripcion || 'Sin descripción'} · ${f.lugar || 'desconocido'} · ${
+              f.calidad || 'ok'
+            } · ${f.uso_sugerido || 'ambos'}`
+        )
+        .join('\n')}`
+    : '';
+
   const userDirectiveBlock = customInstruction?.trim()
     ? `\nINSTRUCCIÓN PRIORITARIA DEL USUARIO (prevalece sobre todo lo demás; la instrucción del usuario prevalece también sobre la duración):\n${customInstruction.trim()}\n`
     : '';
@@ -1122,8 +1331,14 @@ ${formatSentencesForPrompt(sentences)}`;
         .join('\n')}\n`
     : '';
 
+  const segmentsPromptLine = hasPhotos
+    ? `- segmentos[]: lista ordenada de montaje ("frases" con desde_frase y hasta_frase exactos, "recurso" con clip_index, desde y hasta de 1 a 4 s, o "foto" con foto_index y duracion_sec de 1.5 a 3 s — nunca como primer segmento), cada uno con funcion y motivo.`
+    : `- segmentos[]: lista ordenada de montaje ("frases" con desde_frase y hasta_frase exactos, o "recurso" con clip_index, desde y hasta de 1 a 4 s), cada uno con funcion y motivo.`;
+
   const overlaysPromptLine = voiceoverBrollEnabled
-    ? `\n- overlays[]: planos recurso superpuestos mientras habla una frase incluida en \`segmentos\` (anchor_frase, clip_index, start_sec, end_sec, offset_sec, motivo, encuadreX).`
+    ? hasPhotos
+      ? `\n- overlays[]: planos recurso superpuestos mientras habla una frase incluida en \`segmentos\` (anchor_frase, offset_sec, motivo, encuadreX y bien clip_index/start_sec/end_sec de vídeo o bien foto_index/duracion_sec de 1.5 a 4 s de foto).`
+      : `\n- overlays[]: planos recurso superpuestos mientras habla una frase incluida en \`segmentos\` (anchor_frase, clip_index, start_sec, end_sec, offset_sec, motivo, encuadreX).`
     : '';
 
   const discardedPromptLine =
@@ -1142,14 +1357,14 @@ ${formatSentencesForPrompt(sentences)}`;
 ${userDirectiveBlock}${feedbackBlock}
 Material disponible en orden cronológico:
 
-${sections.join('\n\n')}
+${sections.join('\n\n')}${photoInventoryBlock}
 
 Devuelve JSON con:
 - titulo: título atractivo en español.
 - etiqueta: 1 sola palabra en MAYÚSCULAS sin tildes (ej. VIAJE, COCINA, VLOG, HUMOR).
 - gancho: la frase o momento gancho elegido para los primeros 0-3 s.
 - historia: resumen narrativo de 3 a 5 líneas explicando principio, nudo y final.
-- segmentos[]: lista ordenada de montaje ("frases" con desde_frase y hasta_frase exactos, o "recurso" con clip_index, desde y hasta de 1 a 4 s), cada uno con funcion y motivo.${overlaysPromptLine}${discardedPromptLine}
+${segmentsPromptLine}${overlaysPromptLine}${discardedPromptLine}
 - guion_resultante: texto completo seguido de lo que se oirá en el vídeo final.`;
 
   return callGeminiGenerateContent({
@@ -1164,6 +1379,7 @@ Devuelve JSON con:
         coverageMode: normalizedCoverageMode,
         suggestedMaxSec: safeSuggestedMaxSec,
         customInstruction,
+        ...(hasPhotos ? { hasPhotos: true } : {}),
       }
     ),
     parts: [{ text: userPrompt }],
@@ -1277,7 +1493,13 @@ export function deduplicateOverlappingCuts(cuts) {
     for (let j = i + 1; j < safeCuts.length; j += 1) {
       if (droppedIndices.has(j)) continue;
       const b = safeCuts[j];
-      if (a.clip_index !== b.clip_index) continue;
+      const aIsPhoto = isPhotoCut(a);
+      const bIsPhoto = isPhotoCut(b);
+      if (aIsPhoto || bIsPhoto) {
+        if (!(aIsPhoto && bIsPhoto && a.imageIndex === b.imageIndex)) continue;
+      } else if (a.clip_index !== b.clip_index) {
+        continue;
+      }
 
       const bStart = Number(b.start_sec) || 0;
       const bEnd = Number(b.end_sec) || 0;
@@ -1359,7 +1581,9 @@ export function computeUncoveredClips({
       : Array.from({ length: clipDurations.length }, (_, idx) => idx);
 
   const coveredClipIndices = new Set(
-    (Array.isArray(cortes) ? cortes : []).map((c) => Number(c?.clip_index))
+    (Array.isArray(cortes) ? cortes : [])
+      .filter((c) => !isPhotoCut(c))
+      .map((c) => Number(c?.clip_index))
   );
   const discardedClipIndices = new Set(
     (Array.isArray(clipsDescartados) ? clipsDescartados : []).map((d) => Number(d?.clip_index))
@@ -1691,18 +1915,22 @@ export function enforceTargetDuration(cuts, optsOrTargetSec = {}) {
     const candidate = working[cutIdx];
     if (!candidate) return false;
 
-    if (coverageMode === 'todo') {
+    if (coverageMode === 'todo' && !isPhotoCut(candidate)) {
       let clipCount = 0;
       for (const c of working) {
-        if (c.clip_index === candidate.clip_index) clipCount += 1;
+        if (!isPhotoCut(c) && c.clip_index === candidate.clip_index) clipCount += 1;
       }
       if (clipCount <= 1) return false;
     }
 
-    if (candidate.funcion === 'desarrollo' && clipsWithDesarrollo.has(candidate.clip_index)) {
+    if (
+      !isPhotoCut(candidate) &&
+      candidate.funcion === 'desarrollo' &&
+      clipsWithDesarrollo.has(candidate.clip_index)
+    ) {
       let desarrolloForClip = 0;
       for (const c of working) {
-        if (c.clip_index === candidate.clip_index && c.funcion === 'desarrollo') {
+        if (!isPhotoCut(c) && c.clip_index === candidate.clip_index && c.funcion === 'desarrollo') {
           desarrolloForClip += 1;
         }
       }
@@ -1776,9 +2004,19 @@ export function convertPlanSegmentsToCuts({
   durationMode = 'objetivo',
   coverageMode = 'principal',
   suggestedMaxSec = 120,
+  photoInventory = [],
 }) {
   const safeSegmentos = Array.isArray(segmentos) ? segmentos : [];
   const totalSegments = safeSegmentos.length;
+
+  const photoByIndex = new Map();
+  for (const entry of Array.isArray(photoInventory) ? photoInventory : []) {
+    const idx = Number(entry?.foto_index);
+    if (Number.isInteger(idx) && idx >= 0) {
+      photoByIndex.set(idx, entry);
+    }
+  }
+  const usedPhotoCuts = new Set();
 
   // Index every sentence by ID and its position within its clip
   const sentenceLookup = new Map();
@@ -1819,6 +2057,75 @@ export function convertPlanSegmentsToCuts({
     const tipo = seg?.tipo;
     const funcion = VALID_FUNCTIONS.has(seg?.funcion) ? seg.funcion : 'desarrollo';
     const motivo = String(seg?.motivo || 'Momento seleccionado').trim();
+
+    if (tipo === 'foto') {
+      const rawFotoIdx = seg?.foto_index ?? seg?.imageIndex;
+      const fotoIndex =
+        rawFotoIdx !== undefined && rawFotoIdx !== null && rawFotoIdx !== ''
+          ? Number(rawFotoIdx)
+          : NaN;
+      const photoEntry =
+        Number.isInteger(fotoIndex) && fotoIndex >= 0 ? photoByIndex.get(fotoIndex) : null;
+
+      if (!photoEntry) {
+        recordDiscard({
+          index: segIdx,
+          reason: 'foto_invalida',
+          invalidId: Number.isInteger(fotoIndex) ? `F${fotoIndex}` : '',
+          note: `Se descartó 1 plano de foto con índice fuera de rango (${String(rawFotoIdx ?? 'vacío')}).`,
+          tipo,
+          funcion,
+        });
+        continue;
+      }
+
+      if (photoEntry.uso_sugerido === 'descartar') {
+        recordDiscard({
+          index: segIdx,
+          reason: 'foto_invalida',
+          invalidId: `F${fotoIndex}`,
+          note: `Se descartó 1 plano de la foto F${fotoIndex} porque fue marcada como descartada en el inventario.`,
+          tipo,
+          funcion,
+        });
+        continue;
+      }
+
+      if (usedPhotoCuts.has(fotoIndex)) {
+        recordDiscard({
+          index: segIdx,
+          reason: 'foto_invalida',
+          invalidId: `F${fotoIndex}`,
+          note: `Se descartó 1 plano repetido de la foto F${fotoIndex} (máximo 1 uso como plano propio).`,
+          tipo,
+          funcion,
+        });
+        continue;
+      }
+
+      const rawDur = parseOptionalFiniteNumber(seg?.duracion_sec ?? seg?.hasta ?? seg?.end_sec);
+      const clampedDur = round3(
+        Math.max(
+          PHOTO_CUT_MIN_SEC,
+          Math.min(PHOTO_CUT_MAX_SEC, Number.isFinite(rawDur) ? rawDur : 2.0)
+        )
+      );
+
+      usedPhotoCuts.add(fotoIndex);
+      rawCuts.push({
+        id: `cut-${String(cutCounter++).padStart(3, '0')}`,
+        clip_index: 0,
+        imageIndex: fotoIndex,
+        start_sec: 0,
+        end_sec: clampedDur,
+        funcion: funcion === 'cierre' ? 'cierre' : 'recurso',
+        motivo,
+        texto: '',
+        words: [],
+        puntuacion_interes: 7,
+      });
+      continue;
+    }
 
     const startId = String(seg?.desde_frase || '').trim();
     const rawEndId = String(seg?.hasta_frase || '').trim();
@@ -2098,7 +2405,11 @@ export function convertPlanSegmentsToCuts({
     suggestedMaxSec,
   });
   const guionResultante = enforced.cuts
-    .map((c) => (c.texto ? c.texto : `[Recurso visual · ${(c.end_sec - c.start_sec).toFixed(1)}s]`))
+    .map((c) => {
+      if (c.texto) return c.texto;
+      if (isPhotoCut(c)) return `[Foto F${c.imageIndex} · ${(c.end_sec - c.start_sec).toFixed(1)}s]`;
+      return `[Recurso visual · ${(c.end_sec - c.start_sec).toFixed(1)}s]`;
+    })
     .join('\n');
 
   return {
@@ -2136,6 +2447,7 @@ export async function runPhaseBWithValidationRetry({
   ordenClips = null,
   clipLogsByIndex = null,
   baseFeedback = null,
+  photoInventory = [],
 }) {
   const normalizedDurationMode = normalizeDurationMode(durationMode, 'objetivo');
   const normalizedCoverageMode = normalizeCoverageMode(coverageMode, 'principal');
@@ -2156,6 +2468,7 @@ export async function runPhaseBWithValidationRetry({
       durationMode: normalizedDurationMode,
       coverageMode: normalizedCoverageMode,
       suggestedMaxSec,
+      photoInventory,
     });
     const uncoveredClips =
       normalizedCoverageMode === 'todo'
@@ -2192,9 +2505,11 @@ export async function runPhaseBWithValidationRetry({
         suggestedMaxSec,
       });
       const guionResultante = enforced.cuts
-        .map((c) =>
-          c.texto ? c.texto : `[Recurso visual · ${(c.end_sec - c.start_sec).toFixed(1)}s]`
-        )
+        .map((c) => {
+          if (c.texto) return c.texto;
+          if (isPhotoCut(c)) return `[Foto F${c.imageIndex} · ${(c.end_sec - c.start_sec).toFixed(1)}s]`;
+          return `[Recurso visual · ${(c.end_sec - c.start_sec).toFixed(1)}s]`;
+        })
         .join('\n');
       converted = {
         ...converted,
@@ -2284,13 +2599,95 @@ export async function runPhaseBWithValidationRetry({
  * Maps Phase B overlay proposals referencing `anchor_frase` (`C{clip}-F{nnn}`)
  * onto concrete spoken `PlanCut` IDs with `offsetSec` inside the matched cut.
  */
-export function mapPhaseBOverlaysToCuts({ rawOverlays, cortes, sentencesByClip }) {
+function extractPhotoOverlayIndex(ov) {
+  const hasImageIndex =
+    ov?.imageIndex !== undefined && ov?.imageIndex !== null && ov?.imageIndex !== '';
+  const hasFotoIndex =
+    ov?.foto_index !== undefined && ov?.foto_index !== null && ov?.foto_index !== '';
+  if (!hasImageIndex && !hasFotoIndex) {
+    return { isPhotoOverlay: false, photoIndex: NaN };
+  }
+  const raw = hasImageIndex ? ov.imageIndex : ov.foto_index;
+  return { isPhotoOverlay: true, photoIndex: Number(raw) };
+}
+
+function buildMappedOverlayEntry({ raw, id, anchorCutId, offsetSec, photoByIndex }) {
+  const { isPhotoOverlay, photoIndex } = extractPhotoOverlayIndex(raw);
+  if (isPhotoOverlay) {
+    const photoEntry =
+      Number.isInteger(photoIndex) && photoIndex >= 0 ? photoByIndex.get(photoIndex) : null;
+    const rawDur = parseOptionalFiniteNumber(raw.duracion_sec);
+    const fallbackRangeDur =
+      Number.isFinite(Number(raw.start_sec)) &&
+      Number.isFinite(Number(raw.end_sec)) &&
+      Number(raw.end_sec) > Number(raw.start_sec)
+        ? Number(raw.end_sec) - Number(raw.start_sec)
+        : NaN;
+    const effectiveDur = Number.isFinite(rawDur)
+      ? rawDur
+      : Number.isFinite(fallbackRangeDur)
+      ? fallbackRangeDur
+      : 2.5;
+    const clampedDur = round3(
+      Math.max(PHOTO_OVERLAY_MIN_SEC, Math.min(PHOTO_OVERLAY_MAX_SEC, effectiveDur))
+    );
+    const rawEncuadre = parseOptionalFiniteNumber(raw.encuadreX);
+    const resolvedEncuadre = Number.isFinite(rawEncuadre)
+      ? rawEncuadre
+      : Number.isFinite(Number(photoEntry?.encuadreX))
+      ? Number(photoEntry.encuadreX)
+      : undefined;
+
+    return {
+      id,
+      anchorCutId,
+      clip_index: 0,
+      imageIndex: photoIndex,
+      start_sec: 0,
+      end_sec: clampedDur,
+      ...(Number.isFinite(rawDur) ? { duracion_sec: rawDur } : {}),
+      offsetSec,
+      motivo: String(raw.motivo || 'Foto recurso').trim(),
+      ...(resolvedEncuadre !== undefined ? { encuadreX: resolvedEncuadre } : {}),
+    };
+  }
+
+  return {
+    id,
+    anchorCutId,
+    clip_index: Number(raw.clip_index),
+    start_sec: Number(raw.start_sec),
+    end_sec: Number(raw.end_sec),
+    offsetSec,
+    motivo: String(raw.motivo || 'Plano recurso').trim(),
+    encuadreX: Number.isFinite(Number(raw.encuadreX)) ? Number(raw.encuadreX) : 0.5,
+  };
+}
+
+/**
+ * Maps Phase B overlay proposals referencing `anchor_frase` (`C{clip}-F{nnn}`)
+ * onto concrete spoken `PlanCut` IDs with `offsetSec` inside the matched cut.
+ */
+export function mapPhaseBOverlaysToCuts({
+  rawOverlays,
+  cortes,
+  sentencesByClip,
+  photoInventory = [],
+}) {
   const safeRaw = Array.isArray(rawOverlays) ? rawOverlays : [];
   const safeCuts = Array.isArray(cortes) ? cortes : [];
   const notes = [];
 
   if (safeRaw.length === 0) {
     return { mappedOverlays: [], notes };
+  }
+
+  const photoByIndex = new Map();
+  for (const entry of Array.isArray(photoInventory) ? photoInventory : []) {
+    const idx = Number(entry?.foto_index);
+    if (Number.isInteger(idx) && idx >= 0) {
+      photoByIndex.set(idx, entry);
+    }
   }
 
   const sentenceById = new Map();
@@ -2316,16 +2713,15 @@ export function mapPhaseBOverlaysToCuts({ rawOverlays, cortes, sentencesByClip }
 
     // Direct anchorCutId already resolved
     if (typeof raw.anchorCutId === 'string' && cutById.has(raw.anchorCutId)) {
-      mappedOverlays.push({
-        id: raw.id || `ov-${String(mappedOverlays.length + 1).padStart(3, '0')}`,
-        anchorCutId: raw.anchorCutId,
-        clip_index: Number(raw.clip_index),
-        start_sec: Number(raw.start_sec),
-        end_sec: Number(raw.end_sec),
-        offsetSec: round3(Math.max(0, Number(raw.offsetSec ?? raw.offset_sec) || 0)),
-        motivo: String(raw.motivo || 'Plano recurso').trim(),
-        encuadreX: Number.isFinite(Number(raw.encuadreX)) ? Number(raw.encuadreX) : 0.5,
-      });
+      mappedOverlays.push(
+        buildMappedOverlayEntry({
+          raw,
+          id: raw.id || `ov-${String(mappedOverlays.length + 1).padStart(3, '0')}`,
+          anchorCutId: raw.anchorCutId,
+          offsetSec: round3(Math.max(0, Number(raw.offsetSec ?? raw.offset_sec) || 0)),
+          photoByIndex,
+        })
+      );
       continue;
     }
 
@@ -2343,6 +2739,7 @@ export function mapPhaseBOverlaysToCuts({ rawOverlays, cortes, sentencesByClip }
 
     const spokenCandidates = safeCuts.filter(
       (c) =>
+        !isPhotoCut(c) &&
         c.funcion !== 'recurso' &&
         c.clip_index === sentenceEntry.clipIndex &&
         c.end_sec > sentenceEntry.sentence.start - 0.3 &&
@@ -2351,9 +2748,27 @@ export function mapPhaseBOverlaysToCuts({ rawOverlays, cortes, sentencesByClip }
 
     if (spokenCandidates.length === 0) {
       // Relocate overlay to nearest preserved spoken cut of the same clip_index where it fits
-      const ovDur = round3((Number(raw.end_sec) || 0) - (Number(raw.start_sec) || 0));
+      const { isPhotoOverlay } = extractPhotoOverlayIndex(raw);
+      const rawPhotoDur = parseOptionalFiniteNumber(raw.duracion_sec);
+      const ovDur = isPhotoOverlay
+        ? round3(
+            Math.max(
+              PHOTO_OVERLAY_MIN_SEC,
+              Math.min(
+                PHOTO_OVERLAY_MAX_SEC,
+                Number.isFinite(rawPhotoDur)
+                  ? rawPhotoDur
+                  : Number.isFinite(Number(raw.end_sec) - Number(raw.start_sec)) &&
+                    Number(raw.end_sec) > Number(raw.start_sec)
+                  ? Number(raw.end_sec) - Number(raw.start_sec)
+                  : 2.5
+              )
+            )
+          )
+        : round3((Number(raw.end_sec) || 0) - (Number(raw.start_sec) || 0));
+
       const sameClipSpokenCuts = safeCuts.filter(
-        (c) => c.funcion !== 'recurso' && c.clip_index === sentenceEntry.clipIndex
+        (c) => !isPhotoCut(c) && c.funcion !== 'recurso' && c.clip_index === sentenceEntry.clipIndex
       );
 
       const fittingCuts = sameClipSpokenCuts
@@ -2392,16 +2807,15 @@ export function mapPhaseBOverlaysToCuts({ rawOverlays, cortes, sentencesByClip }
       const rawLocalOffset = Math.max(0, targetClipSec - (Number(relocated.cut.start_sec) || 0));
       const clampedOffset = round3(Math.max(relocated.minOff, Math.min(maxOff, rawLocalOffset)));
 
-      mappedOverlays.push({
-        id: raw.id || `ov-${String(mappedOverlays.length + 1).padStart(3, '0')}`,
-        anchorCutId: relocated.cut.id,
-        clip_index: Number(raw.clip_index),
-        start_sec: Number(raw.start_sec),
-        end_sec: Number(raw.end_sec),
-        offsetSec: clampedOffset,
-        motivo: String(raw.motivo || 'Plano recurso').trim(),
-        encuadreX: Number.isFinite(Number(raw.encuadreX)) ? Number(raw.encuadreX) : 0.5,
-      });
+      mappedOverlays.push(
+        buildMappedOverlayEntry({
+          raw,
+          id: raw.id || `ov-${String(mappedOverlays.length + 1).padStart(3, '0')}`,
+          anchorCutId: relocated.cut.id,
+          offsetSec: clampedOffset,
+          photoByIndex,
+        })
+      );
       notes.push(
         `Se reubicó 1 overlay de la frase ${phraseId} al corte ${relocated.cut.id} (clip C${sentenceEntry.clipIndex + 1}).`
       );
@@ -2417,28 +2831,28 @@ export function mapPhaseBOverlaysToCuts({ rawOverlays, cortes, sentencesByClip }
     }
 
     const localOffset = round3(Math.max(0, targetClipSec - matchedCut.start_sec));
-    mappedOverlays.push({
-      id: raw.id || `ov-${String(mappedOverlays.length + 1).padStart(3, '0')}`,
-      anchorCutId: matchedCut.id,
-      clip_index: Number(raw.clip_index),
-      start_sec: Number(raw.start_sec),
-      end_sec: Number(raw.end_sec),
-      offsetSec: localOffset,
-      motivo: String(raw.motivo || 'Plano recurso').trim(),
-      encuadreX: Number.isFinite(Number(raw.encuadreX)) ? Number(raw.encuadreX) : 0.5,
-    });
+    mappedOverlays.push(
+      buildMappedOverlayEntry({
+        raw,
+        id: raw.id || `ov-${String(mappedOverlays.length + 1).padStart(3, '0')}`,
+        anchorCutId: matchedCut.id,
+        offsetSec: localOffset,
+        photoByIndex,
+      })
+    );
   }
 
   return { mappedOverlays, notes };
 }
 
 /**
- * Validates B-roll overlays against all editorial/technical constraints:
- * 1. Duration strictly 1.5..5.0 s, inside source clip limits and anchor cut limits.
+ * Validates B-roll overlays (video or project photo) against all editorial/technical constraints:
+ * 1. Duration strictly 1.5..5.0 s for video (1.5..4.0 s clamped for photos), inside source limits and anchor cut limits.
  * 2. Never during the first 1.5 s of a "gancho" cut (speaker face must be visible).
  * 3. Total overlay coverage on an anchor cut <= 70 % of that cut's duration.
  * 4. No overlaps between overlays on the same anchor cut.
  * 5. Density cap by setting: baja (max 1 per 20 s), media (1 per 10 s), alta (1 per 6 s).
+ * 6. Photo overlays: valid photo in inventory (not discarded), max 1 overlay per photo, encuadreX fallback from inventory.
  */
 export function validateAndFilterOverlays({
   overlays,
@@ -2446,6 +2860,7 @@ export function validateAndFilterOverlays({
   clipDurations = [],
   brollDensity = 'media',
   voiceoverBrollEnabled = true,
+  photoInventory = [],
 }) {
   if (!voiceoverBrollEnabled) {
     return { overlays: [], notas: [] };
@@ -2456,6 +2871,15 @@ export function validateAndFilterOverlays({
   if (rawList.length === 0 || safeCuts.length === 0) {
     return { overlays: [], notas: [] };
   }
+
+  const photoByIndex = new Map();
+  for (const entry of Array.isArray(photoInventory) ? photoInventory : []) {
+    const idx = Number(entry?.foto_index);
+    if (Number.isInteger(idx) && idx >= 0) {
+      photoByIndex.set(idx, entry);
+    }
+  }
+  const usedPhotoOverlays = new Set();
 
   const densityKey = normalizeBrollDensity(brollDensity, 'media');
   const densityWindowSec = OVERLAY_DENSITY_WINDOWS_SEC[densityKey] || 10;
@@ -2505,40 +2929,94 @@ export function validateAndFilterOverlays({
     }
 
     const anchorCut = cutInfo.cut;
-    if (anchorCut.funcion === 'recurso') {
+    if (anchorCut.funcion === 'recurso' || isPhotoCut(anchorCut)) {
       notas.push(`Se descartó 1 overlay porque el corte ancla (${anchorCut.id}) es un plano recurso sin voz.`);
       continue;
     }
 
-    const clipIndex = Number(ov.clip_index);
-    if (!Number.isInteger(clipIndex) || clipIndex < 0 || (clipDurations.length > 0 && clipIndex >= clipDurations.length)) {
-      notas.push(`Se descartó 1 overlay en ${anchorCut.id} por clip recurso inválido (${String(ov.clip_index)}).`);
-      continue;
-    }
-
-    const startSec = Number(ov.start_sec);
-    const endSec = Number(ov.end_sec);
+    const { isPhotoOverlay, photoIndex } = extractPhotoOverlayIndex(ov);
     const offsetSec = Number(ov.offsetSec ?? ov.offset_sec);
 
-    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || !Number.isFinite(offsetSec)) {
-      notas.push(`Se descartó 1 overlay en ${anchorCut.id} por tiempos no numéricos.`);
-      continue;
-    }
+    let clipIndex = 0;
+    let startSec = 0;
+    let endSec = 0;
+    let ovDur = 0;
+    let photoEntry = null;
 
-    const clipDur = clipDurations.length > 0 ? Math.max(0, Number(clipDurations[clipIndex]) || 0) : Infinity;
-    if (startSec < -1e-6 || endSec <= startSec || (Number.isFinite(clipDur) && clipDur > 0 && endSec > clipDur + 1e-6)) {
-      notas.push(
-        `Se descartó 1 overlay en ${anchorCut.id} porque su tramo (${startSec.toFixed(1)}–${endSec.toFixed(1)} s) sale del clip ${clipIndex + 1}.`
-      );
-      continue;
-    }
+    if (isPhotoOverlay) {
+      photoEntry =
+        Number.isInteger(photoIndex) && photoIndex >= 0 ? photoByIndex.get(photoIndex) : null;
+      if (!photoEntry) {
+        notas.push(
+          `Se descartó 1 overlay de foto en ${anchorCut.id} por índice de foto fuera de rango (${String(
+            ov.imageIndex ?? ov.foto_index
+          )}).`
+        );
+        continue;
+      }
+      if (photoEntry.uso_sugerido === 'descartar') {
+        notas.push(
+          `Se descartó 1 overlay de la foto F${photoIndex} en ${anchorCut.id} porque la foto está marcada como descartada.`
+        );
+        continue;
+      }
+      if (usedPhotoOverlays.has(photoIndex)) {
+        notas.push(
+          `Se descartó 1 overlay repetido de la foto F${photoIndex} en ${anchorCut.id} (máximo 1 overlay por foto).`
+        );
+        continue;
+      }
 
-    const ovDur = round3(endSec - startSec);
-    if (ovDur < OVERLAY_MIN_SEC - 1e-6 || ovDur > OVERLAY_MAX_SEC + 1e-6) {
-      notas.push(
-        `Se descartó 1 overlay en ${anchorCut.id} por duración fuera de rango (${ovDur.toFixed(1)} s; permitido ${OVERLAY_MIN_SEC}–${OVERLAY_MAX_SEC} s).`
+      const rawDur = parseOptionalFiniteNumber(ov.duracion_sec);
+      const rawRangeDur =
+        Number.isFinite(Number(ov.start_sec)) &&
+        Number.isFinite(Number(ov.end_sec)) &&
+        Number(ov.end_sec) > Number(ov.start_sec)
+          ? Number(ov.end_sec) - Number(ov.start_sec)
+          : NaN;
+      const baseDur = Number.isFinite(rawDur) ? rawDur : rawRangeDur;
+
+      if (!Number.isFinite(baseDur) || !Number.isFinite(offsetSec)) {
+        notas.push(`Se descartó 1 overlay de foto en ${anchorCut.id} por tiempos no numéricos.`);
+        continue;
+      }
+
+      ovDur = round3(
+        Math.max(PHOTO_OVERLAY_MIN_SEC, Math.min(PHOTO_OVERLAY_MAX_SEC, baseDur))
       );
-      continue;
+      startSec = 0;
+      endSec = ovDur;
+      clipIndex = 0;
+    } else {
+      clipIndex = Number(ov.clip_index);
+      if (!Number.isInteger(clipIndex) || clipIndex < 0 || (clipDurations.length > 0 && clipIndex >= clipDurations.length)) {
+        notas.push(`Se descartó 1 overlay en ${anchorCut.id} por clip recurso inválido (${String(ov.clip_index)}).`);
+        continue;
+      }
+
+      startSec = Number(ov.start_sec);
+      endSec = Number(ov.end_sec);
+
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || !Number.isFinite(offsetSec)) {
+        notas.push(`Se descartó 1 overlay en ${anchorCut.id} por tiempos no numéricos.`);
+        continue;
+      }
+
+      const clipDur = clipDurations.length > 0 ? Math.max(0, Number(clipDurations[clipIndex]) || 0) : Infinity;
+      if (startSec < -1e-6 || endSec <= startSec || (Number.isFinite(clipDur) && clipDur > 0 && endSec > clipDur + 1e-6)) {
+        notas.push(
+          `Se descartó 1 overlay en ${anchorCut.id} porque su tramo (${startSec.toFixed(1)}–${endSec.toFixed(1)} s) sale del clip ${clipIndex + 1}.`
+        );
+        continue;
+      }
+
+      ovDur = round3(endSec - startSec);
+      if (ovDur < OVERLAY_MIN_SEC - 1e-6 || ovDur > OVERLAY_MAX_SEC + 1e-6) {
+        notas.push(
+          `Se descartó 1 overlay en ${anchorCut.id} por duración fuera de rango (${ovDur.toFixed(1)} s; permitido ${OVERLAY_MIN_SEC}–${OVERLAY_MAX_SEC} s).`
+        );
+        continue;
+      }
     }
 
     const anchorDur = cutInfo.durationSec;
@@ -2589,8 +3067,14 @@ export function validateAndFilterOverlays({
       continue;
     }
 
-    const rawEncuadre = Number(ov.encuadreX);
-    const encuadreX = Number.isFinite(rawEncuadre) ? round3(Math.max(0, Math.min(1, rawEncuadre))) : 0.5;
+    const rawEncuadre = parseOptionalFiniteNumber(ov.encuadreX);
+    const fallbackEncuadre =
+      isPhotoOverlay && Number.isFinite(Number(photoEntry?.encuadreX))
+        ? Number(photoEntry.encuadreX)
+        : 0.5;
+    const encuadreX = Number.isFinite(rawEncuadre)
+      ? round3(Math.max(0, Math.min(1, rawEncuadre)))
+      : round3(Math.max(0, Math.min(1, fallbackEncuadre)));
     const cleanId =
       typeof ov.id === 'string' && ov.id.trim()
         ? ov.id.trim()
@@ -2600,13 +3084,17 @@ export function validateAndFilterOverlays({
       id: cleanId,
       anchorCutId: anchorCut.id,
       clip_index: clipIndex,
+      ...(isPhotoOverlay ? { imageIndex: photoIndex } : {}),
       start_sec: round3(Math.max(0, startSec)),
       end_sec: round3(endSec),
       offsetSec: safeOffset,
-      motivo: String(ov.motivo || 'Plano recurso').trim(),
+      motivo: String(ov.motivo || (isPhotoOverlay ? 'Foto recurso' : 'Plano recurso')).trim(),
       encuadreX,
     });
 
+    if (isPhotoOverlay) {
+      usedPhotoOverlays.add(photoIndex);
+    }
     existingIntervals.push([safeOffset, ovEndInCut]);
     intervalsByCutId.set(anchorCut.id, existingIntervals);
     coverageUsedByCutId.set(anchorCut.id, priorCoverage + ovDur);
@@ -2629,12 +3117,17 @@ export async function runPhaseCScriptReview({
   const timelineSummary = cortes
     .map((c, idx) => {
       const dur = (c.end_sec - c.start_sec).toFixed(1);
+      if (isPhotoCut(c)) {
+        return `${idx + 1}. [${c.funcion.toUpperCase()} · ${dur}s · Foto F${c.imageIndex}] [Foto: ${c.motivo}]`;
+      }
       const body = c.texto ? `"${c.texto}"` : `[Plano visual sin voz: ${c.motivo}]`;
       return `${idx + 1}. [${c.funcion.toUpperCase()} · ${dur}s · Clip ${c.clip_index + 1}] ${body}`;
     })
     .join('\n');
 
-  const usedClipSet = new Set((Array.isArray(cortes) ? cortes : []).map((c) => c.clip_index));
+  const usedClipSet = new Set(
+    (Array.isArray(cortes) ? cortes : []).filter((c) => !isPhotoCut(c)).map((c) => c.clip_index)
+  );
   const clipIndices =
     Array.isArray(ordenClips) && ordenClips.length > 0
       ? ordenClips
@@ -2703,6 +3196,8 @@ export async function analyzeCloudJob({
   onWhisperFallbackCpu,
   onWhisperDevice,
   whisperEnv,
+  preparedImages = [],
+  imageNotes = [],
 }) {
   if (!apiKey) {
     throw new Error(
@@ -2863,6 +3358,22 @@ export async function analyzeCloudJob({
     await report('vision', pct);
   }
 
+  // 3b. Phase A for project photos (single Gemini call, only when valid prepared photos exist)
+  let photoInventory = [];
+  const validPreparedImages = (Array.isArray(preparedImages) ? preparedImages : []).filter(
+    (img) => img && img.ok && img.aiPath
+  );
+  if (validPreparedImages.length > 0) {
+    photoInventory = await runPhaseAPhotoInventory({
+      apiKey,
+      model,
+      preparedImages: validPreparedImages,
+      workDir: path.join(workDir, 'images'),
+      pythonBin,
+      env: whisperEnv,
+    });
+  }
+
   // 4. Script stage — Phase B global script (80..92), with tolerant validation, coverage check & 1 guided retry
   await report('guion', 82);
   const invokePhaseB = (feedback = null) =>
@@ -2882,6 +3393,7 @@ export async function analyzeCloudJob({
       revisionFeedback: feedback,
       voiceoverBrollEnabled,
       brollDensity,
+      photoInventory,
     });
 
   let phaseBAttempt = await runPhaseBWithValidationRetry({
@@ -2896,6 +3408,7 @@ export async function analyzeCloudJob({
     suggestedMaxSec,
     ordenClips,
     clipLogsByIndex,
+    photoInventory,
   });
   let phaseBResult = phaseBAttempt.phaseBResult;
   let converted = phaseBAttempt.converted;
@@ -2927,6 +3440,7 @@ export async function analyzeCloudJob({
       ordenClips,
       clipLogsByIndex,
       baseFeedback: review,
+      photoInventory,
     });
     phaseBResult = phaseBAttempt.phaseBResult;
     converted = phaseBAttempt.converted;
@@ -2949,6 +3463,7 @@ export async function analyzeCloudJob({
       rawOverlays: phaseBResult?.overlays,
       cortes: converted.cortes,
       sentencesByClip,
+      photoInventory,
     });
     const validated = validateAndFilterOverlays({
       overlays: mapped.mappedOverlays,
@@ -2956,12 +3471,14 @@ export async function analyzeCloudJob({
       clipDurations,
       brollDensity,
       voiceoverBrollEnabled,
+      photoInventory,
     });
     validatedOverlays = validated.overlays;
     overlayNotes = [...mapped.notes, ...validated.notas];
   }
 
   const notas = [
+    ...(Array.isArray(imageNotes) ? imageNotes : []),
     ...(Array.isArray(converted.validationNotes) ? converted.validationNotes : []),
     ...converted.durationNotes,
     ...overlayNotes,
@@ -2988,6 +3505,7 @@ export async function analyzeCloudJob({
     cortes: converted.cortes,
     ...(clipsDescartados.length > 0 ? { clipsDescartados } : {}),
     ...(voiceoverBrollEnabled ? { overlays: validatedOverlays } : {}),
+    ...(photoInventory.length > 0 ? { fotos: photoInventory } : {}),
   };
 }
 
@@ -3012,6 +3530,8 @@ export async function orchestrateAnalyzeJob({
   whisperDevice = 'cpu',
   progressThrottleMs = 10_000,
   prepareSourcePaths,
+  prepareImagePaths,
+  prepareImagesFn = prepareProjectImages,
   getCachedTranscript,
   saveCachedTranscript,
   patchManifest,
@@ -3076,6 +3596,80 @@ export async function orchestrateAnalyzeJob({
       writeProgress,
     });
 
+    let preparedImages = [];
+    const imageNotes = [];
+    if (
+      Array.isArray(manifest.imageFiles) &&
+      manifest.imageFiles.length > 0 &&
+      typeof prepareImagePaths === 'function'
+    ) {
+      const rawImageEntries = await prepareImagePaths({
+        manifest,
+        workDir,
+        writeProgress,
+      });
+      const validRawEntries = [];
+      for (let i = 0; i < (Array.isArray(rawImageEntries) ? rawImageEntries.length : 0); i += 1) {
+        const entry = rawImageEntries[i];
+        const imgName = String(entry?.name || manifest.imageFiles[i]?.name || `foto_${i}`);
+        if (!entry || !entry.path) {
+          imageNotes.push(
+            `Se omitió la foto ${imgName}: ${entry?.error || 'no disponible'}`
+          );
+          continue;
+        }
+        validRawEntries.push({
+          index: Number.isInteger(entry.index) ? entry.index : i,
+          name: imgName,
+          driveFileId: entry.driveFileId || manifest.imageFiles[i]?.driveFileId,
+          modifiedTime: entry.modifiedTime || manifest.imageFiles[i]?.modifiedTime,
+          path: entry.path,
+        });
+      }
+
+      if (validRawEntries.length > 0) {
+        try {
+          const results = await prepareImagesFn({
+            imagePaths: validRawEntries,
+            workDir: path.join(workDir, 'images'),
+            pythonBin,
+            env: whisperEnv,
+          });
+          for (const res of Array.isArray(results) ? results : []) {
+            if (!res) continue;
+            if (!res.ok) {
+              const imgName = String(
+                res.name ||
+                  validRawEntries.find((e) => e.index === res.index)?.name ||
+                  `foto_${res.index}`
+              );
+              imageNotes.push(
+                `Se omitió la foto ${imgName}: ${res.error || 'error al convertir la imagen'}`
+              );
+              continue;
+            }
+            const sourceEntry = validRawEntries.find((e) => e.index === res.index);
+            preparedImages.push({
+              ...res,
+              name: sourceEntry?.name || res.name || `foto_${res.index}`,
+              sourcePath: sourceEntry?.path || null,
+              driveFileId: sourceEntry?.driveFileId,
+              modifiedTime: sourceEntry?.modifiedTime,
+            });
+          }
+        } catch (imgErr) {
+          const reason = imgErr instanceof Error ? imgErr.message : String(imgErr);
+          for (const entry of validRawEntries) {
+            imageNotes.push(`Se omitió la foto ${entry.name}: ${reason}`);
+          }
+          onLog?.('WARN', 'analyze_images_prepare_failed', {
+            jobId,
+            images: validRawEntries.length,
+          });
+        }
+      }
+    }
+
     const plan = await analyzeCloudJob({
       manifest,
       sourcePaths,
@@ -3092,6 +3686,8 @@ export async function orchestrateAnalyzeJob({
       onWhisperFallbackCpu,
       onWhisperDevice,
       whisperEnv,
+      preparedImages,
+      imageNotes,
       onProgress: async ({ stage, progress }) => {
         await writeProgress(stage, progress, false);
         onLog?.('INFO', 'analyze_progress', { jobId, stage, progress });

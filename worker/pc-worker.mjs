@@ -374,7 +374,30 @@ export function parseCliArgs(argv, env = process.env) {
   return opts;
 }
 
-async function resolveSourceFilePath(driveDir, fileName) {
+export async function resolveSourceFilePath(driveDir, fileName, relativePath) {
+  if (typeof relativePath === 'string' && relativePath.trim()) {
+    const trimmed = relativePath.trim();
+    if (trimmed.includes('\0') || trimmed.includes('\\') || trimmed.startsWith('/')) {
+      return null;
+    }
+    const segments = trimmed.split('/').filter(Boolean);
+    if (segments.length === 0 || segments.some((seg) => seg === '..' || seg === '.')) {
+      return null;
+    }
+    const resolvedDriveDir = path.resolve(driveDir);
+    const candidate = path.resolve(path.join(resolvedDriveDir, ...segments));
+    const rel = path.relative(resolvedDriveDir, candidate);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      return null;
+    }
+    try {
+      const stat = await fsp.stat(candidate);
+      if (stat.isFile()) return candidate;
+    } catch {
+      // File not present at relativePath; fall through to existing lookup logic
+    }
+  }
+
   const direct = path.join(driveDir, fileName);
   if (fs.existsSync(direct)) return direct;
 
@@ -601,7 +624,7 @@ async function processAnalyzeJob({
         const totalClips = current.sourceFiles.length;
         for (let i = 0; i < totalClips; i += 1) {
           const src = current.sourceFiles[i];
-          const found = await resolveSourceFilePath(driveDir, src.name);
+          const found = await resolveSourceFilePath(driveDir, src.name, src.relativePath);
           if (!found) {
             throw new Error(
               `[Drive] No se encontró el clip ${i + 1} en la carpeta sincronizada de Google Drive. Verifica que el archivo esté disponible sin conexión.`
@@ -612,6 +635,25 @@ async function processAnalyzeJob({
           await writeProgress('descarga', pct, i === totalClips - 1);
         }
         return resolvedPaths;
+      },
+      prepareImagePaths: async ({ manifest: current }) => {
+        const images = Array.isArray(current.imageFiles) ? current.imageFiles : [];
+        if (images.length === 0) return [];
+        const resolved = [];
+        for (let i = 0; i < images.length; i += 1) {
+          const img = images[i];
+          const imgName = String(img?.name || `foto_${i}`);
+          const found = await resolveSourceFilePath(driveDir, imgName, img?.relativePath);
+          resolved.push({
+            index: i,
+            name: imgName,
+            driveFileId: img?.driveFileId,
+            modifiedTime: img?.modifiedTime,
+            path: found || null,
+            ...(found ? {} : { error: 'archivo no encontrado en la carpeta sincronizada de Drive' }),
+          });
+        }
+        return resolved;
       },
       getCachedTranscript: async (driveFileId, modifiedTime, cacheOptions) => {
         const hit = await readLocalCachedTranscript(cacheDir, driveFileId, modifiedTime, {
@@ -714,7 +756,7 @@ async function processRenderJob({
     const resolvedPaths = [];
     for (let i = 0; i < claimedManifest.sourceFiles.length; i += 1) {
       const src = claimedManifest.sourceFiles[i];
-      const found = await resolveSourceFilePath(driveDir, src.name);
+      const found = await resolveSourceFilePath(driveDir, src.name, src.relativePath);
       if (!found) {
         throw new Error(
           `No se encontró el vídeo fuente del clip ${i + 1} en la carpeta sincronizada de Google Drive. Asegúrate de que esté sincronizado.`

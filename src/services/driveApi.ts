@@ -102,6 +102,111 @@ export async function listDriveFolderFiles(
   return files;
 }
 
+export interface DriveProjectFolder {
+  folderId: string;
+  folderName: string;
+  files: DriveFileMeta[];
+}
+
+/**
+ * Lists direct project subfolders inside `rootFolderId` whose names do NOT start with `_`,
+ * along with all files inside each subfolder (paginated via `nextPageToken` and annotated
+ * with `parentFolderName`).
+ */
+export async function listDriveProjectFolders(
+  rootFolderId: string,
+  accessToken: string,
+  refreshTokenSilently?: () => Promise<string | null>
+): Promise<DriveProjectFolder[]> {
+  const t0 = performance.now();
+  const { result } = await withDriveAuthRetry(
+    accessToken,
+    async (activeToken) => {
+      const safeRootId = escapeDriveQueryValue(rootFolderId);
+      const foldersQuery = encodeURIComponent(
+        `'${safeRootId}' in parents and mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false`
+      );
+      const folderFields = encodeURIComponent('nextPageToken,files(id,name,modifiedTime)');
+
+      const subfolders: Array<{ id: string; name: string }> = [];
+      let foldersPageToken: string | undefined;
+      do {
+        const pageParam = foldersPageToken
+          ? `&pageToken=${encodeURIComponent(foldersPageToken)}`
+          : '';
+        const url = `${DRIVE_API_BASE}/files?q=${foldersQuery}&fields=${folderFields}&pageSize=100&orderBy=name${pageParam}`;
+        const res = await fetch(url, {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        await assertDriveOk(res, 'Listar subcarpetas de proyecto');
+        const data = (await res.json()) as {
+          files?: Array<{ id: string; name: string }>;
+          nextPageToken?: string;
+        };
+        if (Array.isArray(data.files)) {
+          for (const folder of data.files) {
+            if (folder?.id && folder?.name && !folder.name.startsWith('_')) {
+              subfolders.push(folder);
+            }
+          }
+        }
+        foldersPageToken = data.nextPageToken;
+      } while (foldersPageToken);
+
+      const fileFields = encodeURIComponent(
+        'nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink)'
+      );
+      const projectFolders: DriveProjectFolder[] = [];
+
+      for (const folder of subfolders) {
+        const safeSubId = escapeDriveQueryValue(folder.id);
+        const filesQuery = encodeURIComponent(`'${safeSubId}' in parents and trashed = false`);
+        const folderFiles: DriveFileMeta[] = [];
+        let filesPageToken: string | undefined;
+
+        do {
+          const pageParam = filesPageToken
+            ? `&pageToken=${encodeURIComponent(filesPageToken)}`
+            : '';
+          const url = `${DRIVE_API_BASE}/files?q=${filesQuery}&fields=${fileFields}&pageSize=100&orderBy=name${pageParam}`;
+          const res = await fetch(url, {
+            headers: { Authorization: `Bearer ${activeToken}` },
+          });
+          await assertDriveOk(res, `Listar archivos del proyecto ${folder.name}`);
+          const data = (await res.json()) as {
+            files?: DriveFileMeta[];
+            nextPageToken?: string;
+          };
+          if (Array.isArray(data.files)) {
+            for (const f of data.files) {
+              folderFiles.push({
+                ...f,
+                parentFolderName: folder.name,
+              });
+            }
+          }
+          filesPageToken = data.nextPageToken;
+        } while (filesPageToken);
+
+        projectFolders.push({
+          folderId: folder.id,
+          folderName: folder.name,
+          files: folderFiles,
+        });
+      }
+
+      return projectFolders;
+    },
+    refreshTokenSilently
+  );
+
+  logInfo('Drive', 'Subcarpetas de proyecto listadas correctamente', {
+    proyectos: result.length,
+    ms: Math.round(performance.now() - t0),
+  });
+  return result;
+}
+
 export async function downloadDriveVideo(
   fileId: string,
   accessToken: string,

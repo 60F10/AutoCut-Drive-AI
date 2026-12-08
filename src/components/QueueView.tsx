@@ -8,7 +8,9 @@ import {
   Cloud,
   ExternalLink,
   Film,
+  Folder,
   FolderOpen,
+  Image as ImageIcon,
   Layers,
   Loader2,
   Monitor,
@@ -39,6 +41,7 @@ import {
   exceedsMobileRamThreshold,
   formatAnalyzeStageLabel,
   formatBytes,
+  formatDriveThumbnailUrl,
   formatPcJobStatusLabel,
   formatSeconds,
 } from '../utils/videoPipeline';
@@ -660,9 +663,18 @@ export function QueueView({
             const isRemovable = item.stage === 'pending' || item.stage === 'error';
             const canSelectForCombine = !item.isMultiClip && !active;
             const isSelected = selectedSet.has(item.id);
+            const isProjectFolder = Boolean(item.projectFolderId || item.projectFolderName);
+            const projectVideoCount = item.sourceClips?.length ?? 0;
+            const projectImages = item.imageFiles ?? [];
+            const projectImageCount = projectImages.length;
+            const hasProjectPhotos = projectImageCount > 0;
+            const projectFolderLabel =
+              item.projectFolderName || item.projectName || item.originalName;
 
             const sourceLabel = item.isMultiClip
-              ? `Multi-Clip (${item.sourceClips?.length ?? 2} brutos)`
+              ? isProjectFolder
+                ? 'Carpeta Drive · Multi-Clip'
+                : `Multi-Clip (${item.sourceClips?.length ?? 2} brutos)`
               : item.source === 'drive'
               ? 'Google Drive'
               : item.source === 'local'
@@ -692,15 +704,35 @@ export function QueueView({
                       </label>
                     ) : (
                       <div className="mt-1 flex h-5 w-5 items-center justify-center shrink-0 text-[#ff2a85]">
-                        {item.isMultiClip && <Layers className="h-4 w-4" aria-hidden="true" />}
+                        {isProjectFolder ? (
+                          <Folder className="h-4 w-4 text-[#00f0ff]" aria-hidden="true" />
+                        ) : (
+                          item.isMultiClip && <Layers className="h-4 w-4" aria-hidden="true" />
+                        )}
                       </div>
                     )}
 
                     <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
                         <span className="truncate font-display text-[15px] font-semibold text-[#EEF5FF]">
                           {item.originalName}
                         </span>
+                        {isProjectFolder && (
+                          <span
+                            data-testid={`queue-project-badge-${item.id}`}
+                            className="inline-flex items-center gap-1.5 rounded-sm border border-[#00f0ff]/35 bg-[#00f0ff]/10 px-2 py-0.5 font-mono text-[11px] font-medium text-[#8ef7ff] shrink-0"
+                          >
+                            <Folder className="h-3 w-3 shrink-0 text-[#00f0ff]" aria-hidden="true" />
+                            <span className="max-w-[160px] truncate">{projectFolderLabel}</span>
+                            <span className="text-[#00f0ff]/55" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="tabular-nums">
+                              {projectVideoCount} {projectVideoCount === 1 ? 'vídeo' : 'vídeos'} ·{' '}
+                              {projectImageCount} {projectImageCount === 1 ? 'foto' : 'fotos'}
+                            </span>
+                          </span>
+                        )}
                         {item.analysis?.etiqueta && (
                           <>
                             <span className="text-[#4F627D]" aria-hidden="true">
@@ -728,6 +760,41 @@ export function QueueView({
                           </>
                         ) : null}
                       </div>
+
+                      {hasProjectPhotos && (
+                        <div
+                          data-testid={`queue-project-thumbs-${item.id}`}
+                          className="flex flex-wrap items-center gap-1.5 pt-1"
+                          aria-label={`Miniaturas de fotos de ${projectFolderLabel}`}
+                        >
+                          {projectImages.slice(0, 6).map((img) => {
+                            const thumbUrl = formatDriveThumbnailUrl(img.thumbnailLink, 200);
+                            return thumbUrl ? (
+                              <img
+                                key={img.driveFileId || img.name}
+                                src={thumbUrl}
+                                alt={img.name}
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                className="h-11 w-11 rounded-sm border border-[#00f0ff]/25 bg-[#05060a] object-cover shrink-0"
+                              />
+                            ) : (
+                              <div
+                                key={img.driveFileId || img.name}
+                                title={img.name}
+                                className="flex h-11 w-11 items-center justify-center rounded-sm border border-[#00f0ff]/25 bg-[#05060a] text-[#6d86a8] shrink-0"
+                              >
+                                <ImageIcon className="h-4 w-4" aria-hidden="true" />
+                              </div>
+                            );
+                          })}
+                          {projectImageCount > 6 && (
+                            <span className="flex h-11 min-w-[2.75rem] items-center justify-center rounded-sm border border-[#00f0ff]/25 bg-[#05060a] px-1.5 font-mono text-[11px] font-semibold tabular-nums text-[#8ef7ff]">
+                              +{projectImageCount - 6}
+                            </span>
+                          )}
+                        </div>
+                      )}
 
                       {item.analyzeJobStatus && item.analyzeJobStatus !== 'analyzed' && (
                         <div className="flex flex-wrap items-center gap-2">
@@ -1021,12 +1088,18 @@ export function QueueView({
                           type="button"
                           data-testid={`queue-fast-analyze-${item.id}`}
                           onClick={() => onProcessItem(item.id)}
-                          disabled={isProcessingAny || Boolean(sendingAnalyzeId)}
-                          title="Análisis local rápido por fotogramas sin transcripción de audio"
+                          disabled={hasProjectPhotos || isProcessingAny || Boolean(sendingAnalyzeId)}
+                          title={
+                            hasProjectPhotos
+                              ? 'Proyecto con fotos: usa el PC o la nube'
+                              : 'Análisis local rápido por fotogramas sin transcripción de audio'
+                          }
                           className="inline-flex h-10 sm:h-9 items-center gap-1.5 rounded-md border border-[#00f0ff]/30 bg-[#05060a]/90 px-3 text-xs font-medium text-[#C8D7EC] hover:border-[#00f0ff]/65 hover:text-[#00f0ff] disabled:opacity-45 transition-colors whitespace-nowrap"
                         >
                           <Zap className="h-3.5 w-3.5 text-[#fcee0a]" />
-                          Análisis rápido (sin audio)
+                          {hasProjectPhotos
+                            ? 'Proyecto con fotos: usa el PC o la nube'
+                            : 'Análisis rápido (sin audio)'}
                         </button>
 
                         <button

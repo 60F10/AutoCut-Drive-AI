@@ -29,6 +29,7 @@ import {
   buildWhisperEnv,
   formatSafePcLog,
   parseCliArgs,
+  resolveSourceFilePath,
   shouldPcWorkerClaimJob,
   writeWorkerHeartbeat,
 } from './pc-worker.mjs';
@@ -53,6 +54,8 @@ import {
   shouldCloudWorkerClaimJob,
 } from './cloud-worker.mjs';
 import {
+  PHASE_A_PHOTOS_MAX_TOTAL_BYTES,
+  PHASE_A_PHOTOS_SCHEMA,
   PHASE_B_MANDATORY_COVERAGE_INSTRUCTION,
   PHASE_B_SCHEMA,
   PHASE_B_WITH_OVERLAYS_SCHEMA,
@@ -72,6 +75,7 @@ import {
   normalizeCoverageMode,
   normalizeDurationMode,
   parseWhisperDeviceLine,
+  runPhaseAPhotoInventory,
   runPhaseBWithValidationRetry,
   stripBenignWhisperStderr,
   sortClipsChronologically,
@@ -80,6 +84,7 @@ import {
   uploadProxyToGeminiFilesApi,
   validateAndFilterOverlays,
 } from './analyze-core.mjs';
+import { classifyImageOrientation } from './image-core.mjs';
 
 test('Segment FFmpeg args enforce exact A/V sync (0:v:0, 0:a:0, apad=whole_dur, matching -t) and forbid silenceremove/loudnorm/subtitles', () => {
   assert.equal(getCloudCpuPreset('1080p'), 'veryfast');
@@ -2817,6 +2822,662 @@ test('fetchWithRetry no reintenta 402, 403 ni 404 y el formato final en Files AP
     globalThis.fetch = originalFetch;
   }
 });
+
+test('resolveSourceFilePath resolves valid relativePath first, falls back when missing, and rejects ../ traversal', async () => {
+  const outerDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autocut-resolve-rel-'));
+  const driveDir = path.join(outerDir, 'DriveRoot');
+  const projectDir = path.join(driveDir, 'Paella domingo');
+  const secretPath = path.join(outerDir, 'secreto.mp4');
+  const rootClipPath = path.join(driveDir, 'clip1.mp4');
+  const projectClipPath = path.join(projectDir, 'clip1.mp4');
+
+  try {
+    await fs.mkdir(projectDir, { recursive: true });
+    await fs.writeFile(secretPath, Buffer.from('outside-secret'));
+    await fs.writeFile(rootClipPath, Buffer.from('root-video'));
+    await fs.writeFile(projectClipPath, Buffer.from('project-video'));
+
+    // Valid relativePath prioritizes subfolder even when a root file shares the same name
+    const foundProject = await resolveSourceFilePath(
+      driveDir,
+      'clip1.mp4',
+      'Paella domingo/clip1.mp4'
+    );
+    assert.equal(foundProject, projectClipPath);
+
+    // Valid relativePath that does not exist falls back to root lookup
+    const foundFallback = await resolveSourceFilePath(
+      driveDir,
+      'clip1.mp4',
+      'Carpeta inexistente/clip1.mp4'
+    );
+    assert.equal(foundFallback, rootClipPath);
+
+    // Directory traversal attempts using ../ are strictly rejected
+    const rejectedDirect = await resolveSourceFilePath(driveDir, 'secreto.mp4', '../secreto.mp4');
+    assert.equal(rejectedDirect, null);
+
+    const rejectedNested = await resolveSourceFilePath(
+      driveDir,
+      'secreto.mp4',
+      'Paella domingo/../../secreto.mp4'
+    );
+    assert.equal(rejectedNested, null);
+
+    const rejectedTraversalEvenIfRootExists = await resolveSourceFilePath(
+      driveDir,
+      'clip1.mp4',
+      '../DriveRoot/clip1.mp4'
+    );
+    assert.equal(rejectedTraversalEvenIfRootExists, null);
+  } finally {
+    await fs.rm(outerDir, { recursive: true, force: true });
+  }
+});
+
+test('cleanup brutos_editados only cleans edited root raw videos and never touches project subfolder files', async () => {
+  const driveDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autocut-cleanup-subfolders-'));
+  const jobsDir = path.join(driveDir, '_AutoCut_Jobs');
+  const outputDir = path.join(driveDir, '_AutoCut_Output');
+  const projectDir = path.join(driveDir, 'Paella domingo');
+
+  try {
+    await fs.mkdir(jobsDir, { recursive: true });
+    await fs.mkdir(outputDir, { recursive: true });
+    await fs.mkdir(projectDir, { recursive: true });
+
+    // Project subfolder videos and photo
+    const subClip1 = path.join(projectDir, 'clip1.mp4');
+    const subClip2 = path.join(projectDir, 'clip2.mp4');
+    const subPhoto = path.join(projectDir, 'plato.jpg');
+    await fs.writeFile(subClip1, Buffer.from('sub-clip-1'));
+    await fs.writeFile(subClip2, Buffer.from('sub-clip-2'));
+    await fs.writeFile(subPhoto, Buffer.from('sub-photo-1'));
+
+    // Unrelated root video sharing the same filename as subClip1 (NOT edited itself)
+    const rootSameName = path.join(driveDir, 'clip1.mp4');
+    await fs.writeFile(rootSameName, Buffer.from('root-unreferenced-clip1'));
+
+    // Separately edited root loose video (SHOULD be cleaned)
+    const rootEditedRaw = path.join(driveDir, 'suelto.mp4');
+    await fs.writeFile(rootEditedRaw, Buffer.from('root-edited-raw'));
+
+    // Outputs in _AutoCut_Output
+    await fs.writeFile(
+      path.join(outputDir, 'Paella_domingo_COMBINADO_EDITADO_COCINA.mp4'),
+      Buffer.from('project-output')
+    );
+    await fs.writeFile(
+      path.join(outputDir, 'suelto_EDITADO_VLOG.mp4'),
+      Buffer.from('root-output')
+    );
+
+    // Completed project render job referencing subfolder files via relativePath
+    await fs.writeFile(
+      path.join(jobsDir, 'job_proj_done.json'),
+      JSON.stringify({
+        jobId: 'proj_done',
+        kind: 'render',
+        status: 'completed',
+        outputFileName: 'Paella_domingo_COMBINADO_EDITADO_COCINA.mp4',
+        projectFolderId: 'folder-paella',
+        projectFolderName: 'Paella domingo',
+        sourceFiles: [
+          { name: 'clip1.mp4', driveFileId: 'id-1', relativePath: 'Paella domingo/clip1.mp4' },
+          { name: 'clip2.mp4', driveFileId: 'id-2', relativePath: 'Paella domingo/clip2.mp4' },
+        ],
+        imageFiles: [
+          {
+            name: 'plato.jpg',
+            driveFileId: 'img-1',
+            relativePath: 'Paella domingo/plato.jpg',
+            mimeType: 'image/jpeg',
+          },
+        ],
+      })
+    );
+
+    const res = await cleanEditedRawVideos({ driveDir });
+    assert.equal(res.archivos, 1);
+
+    // Subfolder files MUST remain completely untouched
+    assert.equal(await fs.readFile(subClip1, 'utf8'), 'sub-clip-1');
+    assert.equal(await fs.readFile(subClip2, 'utf8'), 'sub-clip-2');
+    assert.equal(await fs.readFile(subPhoto, 'utf8'), 'sub-photo-1');
+    // Unrelated root clip with matching basename MUST remain untouched
+    assert.equal(await fs.readFile(rootSameName, 'utf8'), 'root-unreferenced-clip1');
+    // Edited loose root video WAS cleaned
+    await assert.rejects(() => fs.access(rootEditedRaw));
+  } finally {
+    await fs.rm(driveDir, { recursive: true, force: true });
+  }
+});
+
+test('cloud-worker routing and claim guards ignore imageFiles and projectFolder metadata without error', () => {
+  const analyzeManifest = {
+    jobId: 'an_cloud_proj',
+    kind: 'analyze',
+    target: 'cloud',
+    status: 'pending',
+    projectFolderId: 'folder-1',
+    projectFolderName: 'Viaje Asturias',
+    sourceFiles: [
+      { name: 'clip1.mp4', driveFileId: 'vid-1', relativePath: 'Viaje Asturias/clip1.mp4' },
+    ],
+    imageFiles: [
+      {
+        name: 'foto1.jpg',
+        driveFileId: 'img-1',
+        relativePath: 'Viaje Asturias/foto1.jpg',
+        mimeType: 'image/jpeg',
+      },
+    ],
+  };
+
+  assert.equal(isAnalyzeManifest(analyzeManifest), true);
+  assert.equal(getCloudJobRoute(analyzeManifest), 'analyze');
+  assert.equal(shouldCloudWorkerClaimJob(analyzeManifest), true);
+
+  const renderManifest = {
+    ...analyzeManifest,
+    jobId: 'job_cloud_proj',
+    kind: 'render',
+  };
+  assert.equal(isAnalyzeManifest(renderManifest), false);
+  assert.equal(getCloudJobRoute(renderManifest), 'render');
+  assert.equal(shouldCloudWorkerClaimJob(renderManifest), true);
+});
+
+test('Fotos del proyecto: convertPlanSegmentsToCuts acepta segmentos tipo "foto" acotados a [1.5, 3] y descarta foto_index inválido, descartado o repetido', () => {
+  const sentencesByClip = new Map([
+    [
+      0,
+      [
+        {
+          id: 'C1-F001',
+          clipIndex: 0,
+          start: 1.0,
+          end: 4.5,
+          text: 'Mira cómo quedó la paella',
+          words: [
+            { start: 1.0, end: 1.8, text: 'Mira' },
+            { start: 1.9, end: 2.6, text: 'cómo' },
+            { start: 2.7, end: 3.4, text: 'quedó' },
+            { start: 3.5, end: 4.5, text: 'la paella' },
+          ],
+        },
+      ],
+    ],
+  ]);
+
+  const photoInventory = [
+    {
+      foto_index: 0,
+      descripcion: 'Paella recién terminada en la mesa',
+      lugar: 'terraza',
+      calidad: 'ok',
+      encuadreX: 0.65,
+      uso_sugerido: 'ambos',
+    },
+    {
+      foto_index: 1,
+      descripcion: 'Detalle del socarrat',
+      lugar: 'mesa',
+      calidad: 'ok',
+      encuadreX: 0.4,
+      uso_sugerido: 'plano',
+    },
+    {
+      foto_index: 2,
+      descripcion: 'Foto movida del suelo',
+      lugar: 'terraza',
+      calidad: 'movida',
+      encuadreX: 0.5,
+      uso_sugerido: 'descartar',
+    },
+  ];
+
+  // PHASE_B_SCHEMA accepts tipo: "foto" and optional foto_index / duracion_sec
+  const segProps = PHASE_B_SCHEMA.properties.segmentos.items.properties;
+  assert.ok(segProps.tipo.enum.includes('foto'));
+  assert.equal(segProps.foto_index.type, 'INTEGER');
+  assert.equal(segProps.duracion_sec.type, 'NUMBER');
+
+  const result = convertPlanSegmentsToCuts({
+    segmentos: [
+      {
+        tipo: 'frases',
+        desde_frase: 'C1-F001',
+        hasta_frase: 'C1-F001',
+        funcion: 'gancho',
+        motivo: 'Gancho hablado',
+      },
+      {
+        tipo: 'foto',
+        foto_index: 0,
+        duracion_sec: 5.5, // clamped down to 3.0
+        funcion: 'cierre',
+        motivo: 'Resultado final de la paella',
+      },
+      {
+        tipo: 'foto',
+        foto_index: 1,
+        duracion_sec: 0.6, // clamped up to 1.5
+        funcion: 'recurso',
+        motivo: 'Detalle del socarrat',
+      },
+      {
+        tipo: 'foto',
+        foto_index: 0, // duplicate photo cut -> discarded
+        duracion_sec: 2.0,
+        funcion: 'recurso',
+        motivo: 'Repetición de foto 0',
+      },
+      {
+        tipo: 'foto',
+        foto_index: 2, // uso_sugerido === 'descartar' -> discarded
+        duracion_sec: 2.0,
+        funcion: 'recurso',
+        motivo: 'Foto movida',
+      },
+      {
+        tipo: 'foto',
+        foto_index: 99, // out of range -> discarded
+        duracion_sec: 2.2,
+        funcion: 'recurso',
+        motivo: 'Índice inexistente',
+      },
+    ],
+    sentencesByClip,
+    clipDurations: [12],
+    silenceTrimEnabled: false,
+    targetDurationSec: 20,
+    photoInventory,
+  });
+
+  // 1 spoken cut + 2 valid photo cuts
+  assert.equal(result.cortes.length, 3);
+  assert.equal(result.cortes[0].funcion, 'gancho');
+  assert.equal('imageIndex' in result.cortes[0], false);
+
+  assert.equal(result.cortes[1].imageIndex, 0);
+  assert.equal(result.cortes[1].start_sec, 0);
+  assert.equal(result.cortes[1].end_sec, 3.0);
+  assert.equal(result.cortes[1].funcion, 'cierre');
+
+  assert.equal(result.cortes[2].imageIndex, 1);
+  assert.equal(result.cortes[2].start_sec, 0);
+  assert.equal(result.cortes[2].end_sec, 1.5);
+  assert.equal(result.cortes[2].funcion, 'recurso');
+
+  // 3 invalid photo segments discarded with reason 'foto_invalida' and Spanish notes
+  assert.equal(result.invalidSegments.length, 3);
+  assert.ok(result.invalidSegments.every((s) => s.reason === 'foto_invalida'));
+  assert.equal(result.validationNotes.length, 3);
+  assert.ok(result.validationNotes.some((n) => n.includes('99')));
+  assert.ok(result.validationNotes.some((n) => n.includes('F2')));
+  assert.ok(result.validationNotes.some((n) => n.includes('F0')));
+});
+
+test('Fotos del proyecto: overlays con foto_index sobre frase ancla válida se aceptan (con encuadreX del inventario y [1.5, 4]) y se descartan con solape o repetición', () => {
+  const sentencesByClip = new Map([
+    [
+      0,
+      [
+        {
+          id: 'C1-F001',
+          clipIndex: 0,
+          start: 0.0,
+          end: 9.0,
+          text: 'Primero doramos el arroz y luego añadimos el caldo bien caliente',
+          words: [],
+        },
+        {
+          id: 'C1-F002',
+          clipIndex: 0,
+          start: 10.0,
+          end: 19.0,
+          text: 'Al final quedó espectacular con toda la familia en la terraza',
+          words: [],
+        },
+      ],
+    ],
+  ]);
+
+  const cortes = [
+    {
+      id: 'cut-001',
+      clip_index: 0,
+      start_sec: 0.0,
+      end_sec: 9.0,
+      funcion: 'desarrollo',
+      motivo: 'Explicación',
+      texto: 'Primero doramos el arroz y luego añadimos el caldo bien caliente',
+      words: [],
+      puntuacion_interes: 8,
+    },
+    {
+      id: 'cut-002',
+      clip_index: 0,
+      start_sec: 10.0,
+      end_sec: 19.0,
+      funcion: 'cierre',
+      motivo: 'Cierre',
+      texto: 'Al final quedó espectacular con toda la familia en la terraza',
+      words: [],
+      puntuacion_interes: 9,
+    },
+  ];
+
+  const photoInventory = [
+    {
+      foto_index: 0,
+      descripcion: 'Arroz en la paellera',
+      lugar: 'cocina',
+      calidad: 'ok',
+      encuadreX: 0.72,
+      uso_sugerido: 'overlay',
+    },
+    {
+      foto_index: 1,
+      descripcion: 'Familia en la terraza',
+      lugar: 'terraza',
+      calidad: 'ok',
+      encuadreX: 0.35,
+      uso_sugerido: 'ambos',
+    },
+    {
+      foto_index: 2,
+      descripcion: 'Desenfocada',
+      lugar: 'cocina',
+      calidad: 'desenfocada',
+      encuadreX: 0.5,
+      uso_sugerido: 'descartar',
+    },
+  ];
+
+  const mapped = mapPhaseBOverlaysToCuts({
+    rawOverlays: [
+      {
+        anchor_frase: 'C1-F001',
+        foto_index: 0,
+        duracion_sec: 5.5, // clamped to 4.0 s
+        offset_sec: 1.0,
+        motivo: 'Muestra el arroz en la paellera',
+        // encuadreX omitted -> falls back to photoInventory[0].encuadreX (0.72)
+      },
+      {
+        anchor_frase: 'C1-F001',
+        foto_index: 1,
+        duracion_sec: 2.0,
+        offset_sec: 2.5, // overlaps [1.0, 5.0] -> discarded
+        motivo: 'Solapada sobre el mismo tramo',
+      },
+      {
+        anchor_frase: 'C1-F002',
+        foto_index: 0, // duplicate photo overlay -> discarded
+        duracion_sec: 2.0,
+        offset_sec: 2.0,
+        motivo: 'Repetida F0',
+      },
+      {
+        anchor_frase: 'C1-F002',
+        foto_index: 2, // descartar -> discarded
+        duracion_sec: 2.0,
+        offset_sec: 3.0,
+        motivo: 'Foto descartada',
+      },
+      {
+        anchor_frase: 'C1-F002',
+        foto_index: 1,
+        duracion_sec: 1.0, // clamped up to 1.5 s
+        offset_sec: 3.0,
+        motivo: 'Foto final de la terraza',
+      },
+    ],
+    cortes,
+    sentencesByClip,
+    photoInventory,
+  });
+
+  const validated = validateAndFilterOverlays({
+    overlays: mapped.mappedOverlays,
+    cortes,
+    clipDurations: [20],
+    brollDensity: 'media',
+    voiceoverBrollEnabled: true,
+    photoInventory,
+  });
+
+  assert.equal(validated.overlays.length, 2);
+
+  assert.equal(validated.overlays[0].anchorCutId, 'cut-001');
+  assert.equal(validated.overlays[0].imageIndex, 0);
+  assert.equal(validated.overlays[0].start_sec, 0);
+  assert.equal(validated.overlays[0].end_sec, 4.0);
+  assert.equal(validated.overlays[0].offsetSec, 1.0);
+  assert.equal(validated.overlays[0].encuadreX, 0.72);
+
+  assert.equal(validated.overlays[1].anchorCutId, 'cut-002');
+  assert.equal(validated.overlays[1].imageIndex, 1);
+  assert.equal(validated.overlays[1].start_sec, 0);
+  assert.equal(validated.overlays[1].end_sec, 1.5);
+  assert.equal(validated.overlays[1].encuadreX, 0.35);
+
+  assert.ok(validated.notas.some((n) => n.includes('solaparse')));
+  assert.ok(validated.notas.some((n) => n.includes('repetido')));
+  assert.ok(validated.notas.some((n) => n.includes('descartada')));
+
+  // When voiceoverBrollEnabled is false, photo overlays are disabled
+  const disabled = validateAndFilterOverlays({
+    overlays: mapped.mappedOverlays,
+    cortes,
+    clipDurations: [20],
+    voiceoverBrollEnabled: false,
+    photoInventory,
+  });
+  assert.deepEqual(disabled, { overlays: [], notas: [] });
+});
+
+test('Regresión sin fotos: plan y prompts sin imageFiles permanecen idénticos al comportamiento anterior', () => {
+  const sentencesByClip = new Map([
+    [
+      0,
+      [
+        {
+          id: 'C1-F001',
+          clipIndex: 0,
+          start: 1.0,
+          end: 4.0,
+          text: 'Empezamos la ruta temprano',
+          words: [
+            { start: 1.0, end: 1.6, text: 'Empezamos' },
+            { start: 1.7, end: 2.1, text: 'la' },
+            { start: 2.2, end: 2.8, text: 'ruta' },
+            { start: 2.9, end: 4.0, text: 'temprano' },
+          ],
+        },
+        {
+          id: 'C1-F002',
+          clipIndex: 0,
+          start: 5.0,
+          end: 8.5,
+          text: 'Y llegamos justo a tiempo para comer',
+          words: [
+            { start: 5.0, end: 5.3, text: 'Y' },
+            { start: 5.4, end: 6.1, text: 'llegamos' },
+            { start: 6.2, end: 6.8, text: 'justo' },
+            { start: 6.9, end: 7.4, text: 'a tiempo' },
+            { start: 7.5, end: 8.5, text: 'para comer' },
+          ],
+        },
+      ],
+    ],
+  ]);
+
+  const converted = convertPlanSegmentsToCuts({
+    segmentos: [
+      { tipo: 'frases', desde_frase: 'C1-F001', hasta_frase: 'C1-F001', funcion: 'gancho', motivo: 'Inicio' },
+      { tipo: 'recurso', clip_index: 0, desde: 8.8, hasta: 10.8, funcion: 'recurso', motivo: 'Paisaje' },
+      { tipo: 'frases', desde_frase: 'C1-F002', hasta_frase: 'C1-F002', funcion: 'cierre', motivo: 'Final' },
+    ],
+    sentencesByClip,
+    clipDurations: [12],
+    silenceTrimEnabled: false,
+    targetDurationSec: 10,
+  });
+
+  // Exact structural snapshot of non-photo cuts (no imageIndex keys, standard labels)
+  assert.deepEqual(
+    converted.cortes.map((c) => ({
+      keys: Object.keys(c),
+      id: c.id,
+      clip_index: c.clip_index,
+      start_sec: c.start_sec,
+      end_sec: c.end_sec,
+      funcion: c.funcion,
+      texto: c.texto,
+    })),
+    [
+      {
+        keys: ['id', 'clip_index', 'start_sec', 'end_sec', 'funcion', 'motivo', 'texto', 'words', 'puntuacion_interes'],
+        id: 'cut-001',
+        clip_index: 0,
+        start_sec: 0.88,
+        end_sec: 4.25,
+        funcion: 'gancho',
+        texto: 'Empezamos la ruta temprano',
+      },
+      {
+        keys: ['id', 'clip_index', 'start_sec', 'end_sec', 'funcion', 'motivo', 'texto', 'words', 'puntuacion_interes'],
+        id: 'cut-002',
+        clip_index: 0,
+        start_sec: 8.8,
+        end_sec: 10.8,
+        funcion: 'recurso',
+        texto: '',
+      },
+      {
+        keys: ['id', 'clip_index', 'start_sec', 'end_sec', 'funcion', 'motivo', 'texto', 'words', 'puntuacion_interes'],
+        id: 'cut-003',
+        clip_index: 0,
+        start_sec: 4.88,
+        end_sec: 8.75,
+        funcion: 'cierre',
+        texto: 'Y llegamos justo a tiempo para comer',
+      },
+    ]
+  );
+  assert.equal(
+    converted.guionResultante,
+    'Empezamos la ruta temprano\n[Recurso visual · 2.0s]\nY llegamos justo a tiempo para comer'
+  );
+
+  // System instruction without photos must NOT mention photo rules
+  const promptNoPhotos = buildPhaseBSystemInstruction('agile_vlog', true, 'media');
+  assert.equal(promptNoPhotos.includes('REGLA DE FOTOS DEL PROYECTO'), false);
+  const promptWithPhotos = buildPhaseBSystemInstruction('agile_vlog', true, 'media', { hasPhotos: true });
+  assert.equal(promptWithPhotos.includes('REGLA DE FOTOS DEL PROYECTO'), true);
+});
+
+test('Phase A de fotos: classifyImageOrientation y runPhaseAPhotoInventory (incluyendo bajada a 768 px si supera 12 MB)', async () => {
+  assert.equal(classifyImageOrientation(1080, 1920), 'vertical');
+  assert.equal(classifyImageOrientation(1920, 1080), 'horizontal');
+  assert.equal(classifyImageOrientation(1200, 1180), 'cuadrada');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autocut_phasea_photos_'));
+  try {
+    const bigAiPath = path.join(tmpDir, 'foto_0_ai_big.jpg');
+    const smallAiPath = path.join(tmpDir, 'foto_0_ai_small.jpg');
+    await fs.writeFile(bigAiPath, Buffer.alloc(16));
+    await fs.truncate(bigAiPath, PHASE_A_PHOTOS_MAX_TOTAL_BYTES + 1024);
+    await fs.writeFile(smallAiPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+
+    let downscaleCall = null;
+    let geminiCall = null;
+
+    const fotos = await runPhaseAPhotoInventory({
+      apiKey: 'test-key',
+      model: 'gemini-3.8-flash',
+      workDir: tmpDir,
+      pythonBin: 'python3',
+      preparedImages: [
+        {
+          index: 0,
+          ok: true,
+          name: 'paella.jpg',
+          sourcePath: bigAiPath,
+          renderPath: bigAiPath,
+          aiPath: bigAiPath,
+          width: 1920,
+          height: 1080,
+          orientation: 'horizontal',
+        },
+      ],
+      prepareImagesFn: async (opts) => {
+        downscaleCall = opts;
+        return [
+          {
+            index: 0,
+            ok: true,
+            aiPath: smallAiPath,
+            renderPath: bigAiPath,
+            width: 768,
+            height: 432,
+            orientation: 'horizontal',
+          },
+        ];
+      },
+      generateContentFn: async (opts) => {
+        geminiCall = opts;
+        return {
+          fotos: [
+            {
+              foto_index: 0,
+              descripcion: 'Paella de marisco humeante',
+              lugar: 'terraza',
+              calidad: 'ok',
+              encuadreX: 0.62,
+              uso_sugerido: 'ambos',
+            },
+            {
+              foto_index: 99, // hallucinated index filtered out
+              descripcion: 'Inventada',
+              lugar: 'nada',
+              calidad: 'ok',
+              encuadreX: 0.5,
+              uso_sugerido: 'plano',
+            },
+          ],
+        };
+      },
+    });
+
+    assert.ok(downscaleCall, 'Should trigger 768px downscale when total _ai.jpg > 12 MB');
+    assert.equal(downscaleCall.aiMaxEdge, 768);
+    assert.equal(downscaleCall.aiOnly, true);
+
+    assert.ok(geminiCall);
+    assert.equal(geminiCall.responseSchema, PHASE_A_PHOTOS_SCHEMA);
+    assert.equal(geminiCall.parts[0].text, 'Foto F0 (horizontal)');
+    assert.equal(geminiCall.parts[1].inlineData.mimeType, 'image/jpeg');
+    assert.equal(geminiCall.parts[1].inlineData.data, Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64'));
+
+    assert.deepEqual(fotos, [
+      {
+        foto_index: 0,
+        descripcion: 'Paella de marisco humeante',
+        lugar: 'terraza',
+        calidad: 'ok',
+        encuadreX: 0.62,
+        uso_sugerido: 'ambos',
+      },
+    ]);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

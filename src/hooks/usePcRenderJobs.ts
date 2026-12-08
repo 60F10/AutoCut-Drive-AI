@@ -21,6 +21,7 @@ import type {
   PcJobSyncEntry,
   PcWorkerStatus,
   ProcessEngineMode,
+  ProjectImageFile,
   QueueItem,
   RenderJobManifest,
   RenderJobSourceFile,
@@ -126,6 +127,7 @@ interface ClipUploadCandidate {
   index: number;
   name: string;
   driveFileId?: string;
+  relativePath?: string;
   modifiedTime?: string;
   rawBlob?: Blob;
   uploadedTempSource?: boolean;
@@ -290,6 +292,7 @@ export function usePcRenderJobs({
           resolvedSourceFiles.push({
             name: clip.name,
             driveFileId: clip.driveFileId,
+            ...(clip.relativePath ? { relativePath: clip.relativePath } : {}),
             ...(clip.modifiedTime ? { modifiedTime: clip.modifiedTime } : {}),
             ...(clip.uploadedTempSource ? { uploadedTempSource: true } : {}),
           });
@@ -684,6 +687,7 @@ export function usePcRenderJobs({
                   id: `${hydratedId}-clip-${idx}`,
                   source: 'drive',
                   driveFileId: sf.driveFileId,
+                  ...(sf.relativePath ? { relativePath: sf.relativePath } : {}),
                   modifiedTime: sf.modifiedTime,
                   originalName: sf.name,
                   mimeType: 'video/mp4',
@@ -696,8 +700,15 @@ export function usePcRenderJobs({
                   driveFileId: isMulti ? undefined : manifest.sourceFiles[0]?.driveFileId,
                   isMultiClip: isMulti,
                   projectName: manifest.projectName,
+                  projectFolderId: manifest.projectFolderId,
+                  projectFolderName: manifest.projectFolderName,
+                  ...(manifest.imageFiles && manifest.imageFiles.length > 0
+                    ? { imageFiles: manifest.imageFiles }
+                    : {}),
                   originalName: isMulti
-                    ? manifest.projectName
+                    ? manifest.projectFolderName
+                      ? manifest.projectFolderName
+                      : manifest.projectName
                       ? `${manifest.projectName} (${manifest.sourceFiles.length} clips)`
                       : `${manifest.sourceFiles[0]?.name || 'Multi-Clip'} + ${manifest.sourceFiles.length - 1} más`
                     : manifest.sourceFiles[0]?.name || 'Vídeo analizado remotamente',
@@ -848,6 +859,9 @@ export function usePcRenderJobs({
       coverageMode?: AnalyzeCoverageMode;
       targetDurationSec?: number;
       projectName?: string;
+      projectFolderId?: string;
+      projectFolderName?: string;
+      imageFiles?: ProjectImageFile[];
       isMultiClip: boolean;
       target: RenderJobTarget;
       token: string;
@@ -870,6 +884,9 @@ export function usePcRenderJobs({
         brollAmbientAudioEnabled,
         queueItemId: params.queueItemId,
         projectName: params.projectName,
+        projectFolderId: params.projectFolderId,
+        projectFolderName: params.projectFolderName,
+        imageFiles: params.imageFiles,
         isMultiClip: params.isMultiClip,
         target,
       });
@@ -1039,6 +1056,9 @@ export function usePcRenderJobs({
               index: idx,
               name: clip.originalName,
               driveFileId: clip.driveFileId,
+              relativePath:
+                clip.relativePath ||
+                (item.projectFolderName ? `${item.projectFolderName}/${clip.originalName}` : undefined),
               modifiedTime: clip.modifiedTime,
               rawBlob: clip.rawBlob,
             }))
@@ -1088,6 +1108,9 @@ export function usePcRenderJobs({
           coverageMode: storyOptions?.coverageMode ?? item.analyzeCoverageMode,
           targetDurationSec: storyOptions?.targetDurationSec ?? item.analyzeTargetDurationSec,
           projectName: item.projectName,
+          projectFolderId: item.projectFolderId,
+          projectFolderName: item.projectFolderName,
+          imageFiles: item.imageFiles,
           isMultiClip: isMulti,
           target,
           token,
@@ -1372,6 +1395,9 @@ export function usePcRenderJobs({
               index: idx,
               name: clip.originalName,
               driveFileId: clip.driveFileId,
+              relativePath:
+                clip.relativePath ||
+                (item.projectFolderName ? `${item.projectFolderName}/${clip.originalName}` : undefined),
               modifiedTime: clip.modifiedTime,
               rawBlob: clip.rawBlob,
             }))
@@ -1416,6 +1442,9 @@ export function usePcRenderJobs({
           coverageMode: nextCoverageMode,
           targetDurationSec: nextTargetDurationSec,
           projectName: item.projectName,
+          projectFolderId: item.projectFolderId,
+          projectFolderName: item.projectFolderName,
+          imageFiles: item.imageFiles,
           isMultiClip: isMulti,
           target,
           token,
@@ -1510,6 +1539,9 @@ export function usePcRenderJobs({
                 index: idx,
                 name: clip.originalName,
                 driveFileId: clip.driveFileId,
+                relativePath:
+                  clip.relativePath ||
+                  (item.projectFolderName ? `${item.projectFolderName}/${clip.originalName}` : undefined),
                 modifiedTime: clip.modifiedTime,
                 rawBlob: clip.rawBlob,
               }))
@@ -1528,6 +1560,7 @@ export function usePcRenderJobs({
             sourceFilesOverride = uploadedSources.map((s) => ({
               name: s.name,
               driveFileId: s.driveFileId,
+              ...(s.relativePath ? { relativePath: s.relativePath } : {}),
               ...(s.uploadedTempSource ? { uploadedTempSource: true } : {}),
             }));
           }
@@ -1683,6 +1716,9 @@ export function usePcRenderJobs({
               index: idx,
               name: clip.originalName,
               driveFileId: clip.driveFileId,
+              relativePath:
+                clip.relativePath ||
+                (item.projectFolderName ? `${item.projectFolderName}/${clip.originalName}` : undefined),
               modifiedTime: clip.modifiedTime,
               rawBlob: clip.rawBlob,
             }))
@@ -1700,6 +1736,7 @@ export function usePcRenderJobs({
         const resolvedSourceFiles: RenderJobSourceFile[] = uploadedSources.map((s) => ({
           name: s.name,
           driveFileId: s.driveFileId,
+          ...(s.relativePath ? { relativePath: s.relativePath } : {}),
           ...(s.uploadedTempSource ? { uploadedTempSource: true } : {}),
         }));
 

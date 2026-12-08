@@ -16,9 +16,12 @@ import type {
   FramingMode,
   GeminiEditPlan,
   PlanOverlay,
+  ProjectFolderScan,
+  ProjectImageFile,
   QueueItem,
   RenderJobManifest,
   RenderJobOverlay,
+  RenderJobSourceFile,
   RenderJobStatus,
   SubtitleBlock,
   SubtitleStyleProfile,
@@ -32,6 +35,8 @@ import {
 } from './subtitleStyles.ts';
 
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm']);
+export const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif']);
+export const MAX_PROJECT_IMAGES = 20;
 const EDITED_MARKER = '_EDITADO';
 
 export const MOBILE_RAM_WARNING_BYTES = 200 * 1024 * 1024; // 200 MB
@@ -400,6 +405,25 @@ export function isSupportedVideoFile(name: string, mimeType?: string): boolean {
   return false;
 }
 
+export function isSupportedImageFile(name: string, mimeType?: string): boolean {
+  const ext = getExtension(name);
+  if (IMAGE_EXTENSIONS.has(ext)) return true;
+  if (mimeType) {
+    return mimeType.toLowerCase().startsWith('image/');
+  }
+  return false;
+}
+
+export function formatDriveThumbnailUrl(thumbnailLink?: string, size = 200): string | undefined {
+  if (!thumbnailLink || typeof thumbnailLink !== 'string') return undefined;
+  const trimmed = thumbnailLink.trim();
+  if (!trimmed) return undefined;
+  if (/=s\d+(?:-[a-z0-9]+)*$/i.test(trimmed)) {
+    return trimmed.replace(/=s\d+(?:-[a-z0-9]+)*$/i, `=s${size}`);
+  }
+  return `${trimmed}=s${size}`;
+}
+
 /**
  * Sanitizes Gemini's `etiqueta` to 1 uppercase word without accents or special characters.
  */
@@ -482,6 +506,59 @@ export function detectPendingVideos(files: DriveFileMeta[]): FolderScanResult {
   }
 
   return { pending, alreadyEditedSources, editedOutputs };
+}
+
+export interface ProjectFolderInput {
+  folderId: string;
+  folderName: string;
+  files: DriveFileMeta[];
+}
+
+function compareDriveFilesByName(a: DriveFileMeta, b: DriveFileMeta): number {
+  return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+/**
+ * Scans Drive project subfolders (ignoring `_`-prefixed folders and folders without videos),
+ * collects sorted videos and up to `MAX_PROJECT_IMAGES` sorted photos, and marks
+ * `alreadyEdited` when a `{slug}_COMBINADO_EDITADO*` file exists in root or `_AutoCut_Output`.
+ */
+export function detectPendingProjects(
+  folders: ProjectFolderInput[],
+  rootFiles: DriveFileMeta[],
+  outputFiles: DriveFileMeta[]
+): ProjectFolderScan[] {
+  const allUpperNames = [...rootFiles, ...outputFiles].map((f) => f.name.toUpperCase());
+  const results: ProjectFolderScan[] = [];
+
+  for (const folder of folders) {
+    if (!folder?.folderName || folder.folderName.startsWith('_')) continue;
+
+    const folderFiles = Array.isArray(folder.files) ? folder.files : [];
+    const videos = folderFiles
+      .filter((file) => isSupportedVideoFile(file.name, file.mimeType))
+      .sort(compareDriveFilesByName);
+
+    if (videos.length === 0) continue;
+
+    const images = folderFiles
+      .filter((file) => isSupportedImageFile(file.name, file.mimeType))
+      .sort(compareDriveFilesByName)
+      .slice(0, MAX_PROJECT_IMAGES);
+
+    const expectedPrefix = `${sanitizeProjectSlug(folder.folderName)}_COMBINADO${EDITED_MARKER}`.toUpperCase();
+    const alreadyEdited = allUpperNames.some((name) => name.startsWith(expectedPrefix));
+
+    results.push({
+      folderId: folder.folderId,
+      folderName: folder.folderName,
+      videos,
+      images,
+      alreadyEdited,
+    });
+  }
+
+  return results;
 }
 
 /**
@@ -1509,6 +1586,9 @@ export function buildAnalyzeJobManifest(input: {
   target?: import('../types').RenderJobTarget;
   queueItemId?: string;
   projectName?: string;
+  projectFolderId?: string;
+  projectFolderName?: string;
+  imageFiles?: ProjectImageFile[];
   isMultiClip?: boolean;
   jobId?: string;
   createdAt?: string;
@@ -1537,6 +1617,17 @@ export function buildAnalyzeJobManifest(input: {
   const cleanedVocabulary = normalizeTranscriptionVocabulary(input.transcriptionVocabulary);
   const createdAt = input.createdAt || new Date().toISOString();
   const target: import('../types').RenderJobTarget = input.target === 'pc' ? 'pc' : 'cloud';
+  const normalizedImageFiles =
+    Array.isArray(input.imageFiles) && input.imageFiles.length > 0
+      ? input.imageFiles.map((img) => ({
+          name: img.name,
+          driveFileId: img.driveFileId,
+          ...(img.relativePath ? { relativePath: img.relativePath } : {}),
+          mimeType: img.mimeType,
+          ...(img.modifiedTime ? { modifiedTime: img.modifiedTime } : {}),
+          ...(img.thumbnailLink ? { thumbnailLink: img.thumbnailLink } : {}),
+        }))
+      : undefined;
 
   return {
     jobId: input.jobId || generatePcRenderJobId(),
@@ -1550,6 +1641,7 @@ export function buildAnalyzeJobManifest(input: {
     sourceFiles: input.sourceFiles.map((s) => ({
       name: s.name,
       driveFileId: s.driveFileId,
+      ...(s.relativePath ? { relativePath: s.relativePath } : {}),
       ...(s.modifiedTime ? { modifiedTime: s.modifiedTime } : {}),
       ...(s.uploadedTempSource ? { uploadedTempSource: true } : {}),
     })),
@@ -1573,6 +1665,9 @@ export function buildAnalyzeJobManifest(input: {
     },
     ...(input.queueItemId ? { queueItemId: input.queueItemId } : {}),
     ...(input.projectName ? { projectName: input.projectName } : {}),
+    ...(input.projectFolderId ? { projectFolderId: input.projectFolderId } : {}),
+    ...(input.projectFolderName ? { projectFolderName: input.projectFolderName } : {}),
+    ...(normalizedImageFiles ? { imageFiles: normalizedImageFiles } : {}),
     isMultiClip,
   };
 }
@@ -1586,42 +1681,86 @@ export function cloudEditPlanToGeminiEditPlan(
   plan: CloudEditPlan,
   options?: { targetDurationSec?: number }
 ): GeminiEditPlan {
-  const cortes: VideoCut[] = (Array.isArray(plan.cortes) ? plan.cortes : []).map((cut, idx) => ({
-    id: cut.id || `cloud-cut-${idx + 1}`,
-    clip_index: Math.max(0, Number(cut.clip_index) || 0),
-    start_sec: Number(Math.max(0, Number(cut.start_sec) || 0).toFixed(3)),
-    end_sec: Number(Math.max((Number(cut.start_sec) || 0) + 0.15, Number(cut.end_sec) || 0.15).toFixed(3)),
-    motivo: String(cut.motivo || 'Corte seleccionado por IA').trim(),
-    puntuacion_interes: Math.max(1, Math.min(10, Math.round(Number(cut.puntuacion_interes) || 8))),
-    enabled: true,
-    funcion: cut.funcion,
-    texto: String(cut.texto || '').trim(),
-    words: Array.isArray(cut.words)
-      ? cut.words.map((w) => ({
-          start: Number(Number(w.start).toFixed(3)),
-          end: Number(Number(w.end).toFixed(3)),
-          text: String(w.text || '').trim(),
-        }))
-      : [],
-  }));
+  const cortes: VideoCut[] = (Array.isArray(plan.cortes) ? plan.cortes : []).map((cut, idx) => {
+    const rawImageIndex = Number(cut.imageIndex);
+    const hasImageIndex =
+      cut.imageIndex !== undefined &&
+      cut.imageIndex !== null &&
+      Number.isInteger(rawImageIndex) &&
+      rawImageIndex >= 0;
+    return {
+      id: cut.id || `cloud-cut-${idx + 1}`,
+      clip_index: Math.max(0, Number(cut.clip_index) || 0),
+      ...(hasImageIndex ? { imageIndex: rawImageIndex } : {}),
+      start_sec: Number(Math.max(0, Number(cut.start_sec) || 0).toFixed(3)),
+      end_sec: Number(Math.max((Number(cut.start_sec) || 0) + 0.15, Number(cut.end_sec) || 0.15).toFixed(3)),
+      motivo: String(cut.motivo || 'Corte seleccionado por IA').trim(),
+      puntuacion_interes: Math.max(1, Math.min(10, Math.round(Number(cut.puntuacion_interes) || 8))),
+      enabled: true,
+      funcion: cut.funcion,
+      texto: String(cut.texto || '').trim(),
+      words: Array.isArray(cut.words)
+        ? cut.words.map((w) => ({
+            start: Number(Number(w.start).toFixed(3)),
+            end: Number(Number(w.end).toFixed(3)),
+            text: String(w.text || '').trim(),
+          }))
+        : [],
+    };
+  });
 
   const overlays: PlanOverlay[] = Array.isArray(plan.overlays)
     ? plan.overlays
         .filter((ov) => ov && ov.anchorCutId)
-        .map((ov, idx) => ({
-          id: ov.id || `ov-${idx + 1}`,
-          anchorCutId: String(ov.anchorCutId),
-          clip_index: Math.max(0, Number(ov.clip_index) || 0),
-          start_sec: Number(Math.max(0, Number(ov.start_sec) || 0).toFixed(3)),
-          end_sec: Number(
-            Math.max((Number(ov.start_sec) || 0) + 0.15, Number(ov.end_sec) || 0.15).toFixed(3)
-          ),
-          offsetSec: Number(Math.max(0, Number(ov.offsetSec) || 0).toFixed(3)),
-          motivo: String(ov.motivo || 'Plano recurso sobre voz').trim(),
+        .map((ov, idx) => {
+          const rawImageIndex = Number(ov.imageIndex);
+          const hasImageIndex =
+            ov.imageIndex !== undefined &&
+            ov.imageIndex !== null &&
+            Number.isInteger(rawImageIndex) &&
+            rawImageIndex >= 0;
+          return {
+            id: ov.id || `ov-${idx + 1}`,
+            anchorCutId: String(ov.anchorCutId),
+            clip_index: Math.max(0, Number(ov.clip_index) || 0),
+            ...(hasImageIndex ? { imageIndex: rawImageIndex } : {}),
+            start_sec: Number(Math.max(0, Number(ov.start_sec) || 0).toFixed(3)),
+            end_sec: Number(
+              Math.max((Number(ov.start_sec) || 0) + 0.15, Number(ov.end_sec) || 0.15).toFixed(3)
+            ),
+            offsetSec: Number(Math.max(0, Number(ov.offsetSec) || 0).toFixed(3)),
+            motivo: String(ov.motivo || 'Plano recurso sobre voz').trim(),
+            encuadreX: Number(
+              Math.max(0, Math.min(1, Number.isFinite(Number(ov.encuadreX)) ? Number(ov.encuadreX) : 0.5)).toFixed(3)
+            ),
+            enabled: ov.enabled !== false,
+          };
+        })
+    : [];
+
+  const fotos = Array.isArray(plan.fotos)
+    ? plan.fotos
+        .filter((f) => f && Number.isInteger(Number(f.foto_index)) && Number(f.foto_index) >= 0)
+        .map((f) => ({
+          foto_index: Number(f.foto_index),
+          descripcion: String(f.descripcion || '').trim(),
+          lugar: String(f.lugar || '').trim(),
+          calidad: (
+            f.calidad === 'movida' || f.calidad === 'oscura' || f.calidad === 'desenfocada'
+              ? f.calidad
+              : 'ok'
+          ) as 'ok' | 'movida' | 'oscura' | 'desenfocada',
           encuadreX: Number(
-            Math.max(0, Math.min(1, Number.isFinite(Number(ov.encuadreX)) ? Number(ov.encuadreX) : 0.5)).toFixed(3)
+            Math.max(0, Math.min(1, Number.isFinite(Number(f.encuadreX)) ? Number(f.encuadreX) : 0.5)).toFixed(3)
           ),
-          enabled: ov.enabled !== false,
+          uso_sugerido: (
+            f.uso_sugerido === 'overlay' ||
+            f.uso_sugerido === 'plano' ||
+            f.uso_sugerido === 'ambos' ||
+            f.uso_sugerido === 'descartar'
+              ? f.uso_sugerido
+              : 'ambos'
+          ) as 'overlay' | 'plano' | 'ambos' | 'descartar',
         }))
     : [];
 
@@ -1647,6 +1786,7 @@ export function cloudEditPlanToGeminiEditPlan(
     duracion_objetivo_seg: Math.max(5, targetSec),
     cortes,
     ...(overlays.length > 0 ? { overlays } : {}),
+    ...(fotos.length > 0 ? { fotos } : {}),
     ...(clipsDescartados.length > 0 ? { clipsDescartados } : {}),
     gancho: String(plan.gancho || '').trim(),
     historia: String(plan.historia || '').trim(),
@@ -1676,6 +1816,9 @@ export function buildRenderJobManifest(input: {
     | 'outputFileName'
     | 'isMultiClip'
     | 'projectName'
+    | 'projectFolderId'
+    | 'projectFolderName'
+    | 'imageFiles'
     | 'sourceClips'
     | 'analysis'
   >;
@@ -1687,7 +1830,10 @@ export function buildRenderJobManifest(input: {
   brollSmoothPanEnabled?: boolean;
   brollAmbientAudioEnabled?: boolean;
   target?: import('../types').RenderJobTarget;
-  sourceFilesOverride?: import('../types').RenderJobSourceFile[];
+  sourceFilesOverride?: RenderJobSourceFile[];
+  imageFiles?: ProjectImageFile[];
+  projectFolderId?: string;
+  projectFolderName?: string;
   jobId?: string;
   createdAt?: string;
 }): RenderJobManifest {
@@ -1709,13 +1855,35 @@ export function buildRenderJobManifest(input: {
   const brollAmbientAudioEnabled = Boolean(input.brollAmbientAudioEnabled);
 
   const isMulti = Boolean(item.isMultiClip && item.sourceClips && item.sourceClips.length > 0);
-  const sourceFiles =
+  const resolvedProjectFolderId = input.projectFolderId ?? item.projectFolderId;
+  const resolvedProjectFolderName = input.projectFolderName ?? item.projectFolderName;
+  const rawImageFiles = input.imageFiles ?? item.imageFiles;
+  const normalizedImageFiles =
+    Array.isArray(rawImageFiles) && rawImageFiles.length > 0
+      ? rawImageFiles.map((img) => ({
+          name: img.name,
+          driveFileId: img.driveFileId,
+          ...(img.relativePath ? { relativePath: img.relativePath } : {}),
+          mimeType: img.mimeType,
+          ...(img.modifiedTime ? { modifiedTime: img.modifiedTime } : {}),
+          ...(img.thumbnailLink ? { thumbnailLink: img.thumbnailLink } : {}),
+        }))
+      : undefined;
+
+  const sourceFiles: RenderJobSourceFile[] =
     input.sourceFilesOverride && input.sourceFilesOverride.length > 0
-      ? input.sourceFilesOverride
+      ? input.sourceFilesOverride.map((src) => ({
+          name: src.name,
+          ...(src.driveFileId ? { driveFileId: src.driveFileId } : {}),
+          ...(src.relativePath ? { relativePath: src.relativePath } : {}),
+          ...(src.modifiedTime ? { modifiedTime: src.modifiedTime } : {}),
+          ...(src.uploadedTempSource ? { uploadedTempSource: true } : {}),
+        }))
       : isMulti
       ? item.sourceClips!.map((clip) => ({
           name: clip.originalName,
           ...(clip.driveFileId ? { driveFileId: clip.driveFileId } : {}),
+          ...(clip.relativePath ? { relativePath: clip.relativePath } : {}),
         }))
       : [
           {
@@ -1833,6 +2001,9 @@ export function buildRenderJobManifest(input: {
     title: plan.titulo_interno,
     etiqueta: plan.etiqueta,
     isMultiClip: isMulti,
+    ...(resolvedProjectFolderId ? { projectFolderId: resolvedProjectFolderId } : {}),
+    ...(resolvedProjectFolderName ? { projectFolderName: resolvedProjectFolderName } : {}),
+    ...(normalizedImageFiles ? { imageFiles: normalizedImageFiles } : {}),
   };
 }
 

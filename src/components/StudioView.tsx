@@ -1316,46 +1316,59 @@ export function StudioView({
                           <Zap className="h-3.5 w-3.5" />
                           Cambiar a 720p móvil
                         </button>
-                        {hasRealSource && enabledCuts.length > 0 && (
-                          <button
-                            type="button"
-                            data-testid="studio-switch-720p-and-render-btn"
-                            disabled={isRendering}
-                            onClick={() => {
-                              onChangeExportQuality('mobile_fast');
-                              onRerenderItem(currentItem.id, 'mobile_fast');
-                            }}
-                            className="inline-flex h-9 items-center gap-1.5 cyber-btn-primary px-3 text-[11px] font-semibold disabled:opacity-45"
-                          >
-                            <Zap className="h-3.5 w-3.5" />
-                            720p y renderizar ahora
-                          </button>
-                        )}
+                        {hasRealSource &&
+                          enabledCuts.length > 0 &&
+                          (currentItem.imageFiles?.length ?? 0) === 0 && (
+                            <button
+                              type="button"
+                              data-testid="studio-switch-720p-and-render-btn"
+                              disabled={isRendering}
+                              onClick={() => {
+                                onChangeExportQuality('mobile_fast');
+                                onRerenderItem(currentItem.id, 'mobile_fast');
+                              }}
+                              className="inline-flex h-9 items-center gap-1.5 cyber-btn-primary px-3 text-[11px] font-semibold disabled:opacity-45"
+                            >
+                              <Zap className="h-3.5 w-3.5" />
+                              720p y renderizar ahora
+                            </button>
+                          )}
                       </div>
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    data-testid="studio-render-final-btn"
-                    onClick={() => onRerenderItem(currentItem.id)}
-                    disabled={isRendering || enabledCuts.length === 0 || !hasRealSource}
-                    title={
-                      !hasRealSource
-                        ? 'Disponible para vídeos reales descargados de Drive o cargados localmente'
-                        : 'Renderizado local con FFmpeg.wasm (recomendado solo para clips cortos)'
-                    }
-                    className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-md border border-[#fcee0a]/35 bg-[#fcee0a]/[0.08] px-3 text-xs font-semibold text-[#FEF08A] hover:bg-[#fcee0a]/15 hover:border-[#fcee0a]/65 disabled:opacity-45 transition-colors whitespace-nowrap"
-                  >
-                    {isRendering ? (
-                      <RefreshCw className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Smartphone className="h-4 w-4" />
-                    )}
-                    {isPendingFinalRender
-                      ? `Renderizar en este móvil (${enabledCuts.length})`
-                      : `Re-renderizar en este móvil (${enabledCuts.length})`}
-                  </button>
+                  {(() => {
+                    const hasProjectPhotos = (currentItem.imageFiles?.length ?? 0) > 0;
+                    return (
+                      <button
+                        type="button"
+                        data-testid="studio-render-final-btn"
+                        onClick={() => onRerenderItem(currentItem.id)}
+                        disabled={
+                          hasProjectPhotos || isRendering || enabledCuts.length === 0 || !hasRealSource
+                        }
+                        title={
+                          hasProjectPhotos
+                            ? 'Proyecto con fotos: usa el PC o la nube'
+                            : !hasRealSource
+                            ? 'Disponible para vídeos reales descargados de Drive o cargados localmente'
+                            : 'Renderizado local con FFmpeg.wasm (recomendado solo para clips cortos)'
+                        }
+                        className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-md border border-[#fcee0a]/35 bg-[#fcee0a]/[0.08] px-3 text-xs font-semibold text-[#FEF08A] hover:bg-[#fcee0a]/15 hover:border-[#fcee0a]/65 disabled:opacity-45 transition-colors whitespace-nowrap"
+                      >
+                        {isRendering ? (
+                          <RefreshCw className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Smartphone className="h-4 w-4" />
+                        )}
+                        {hasProjectPhotos
+                          ? 'Proyecto con fotos: usa el PC o la nube'
+                          : isPendingFinalRender
+                          ? `Renderizar en este móvil (${enabledCuts.length})`
+                          : `Re-renderizar en este móvil (${enabledCuts.length})`}
+                      </button>
+                    );
+                  })()}
                 </div>
               )}
             </div>

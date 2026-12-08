@@ -315,16 +315,21 @@ export async function findEditedRawVideos({ driveDir }) {
     if (!entry.isFile() || !JOB_FILE_PATTERN.test(entry.name)) continue;
     const manifest = await readJsonSafe(path.join(jobsDir, entry.name));
     if (!manifest) continue;
-    const names = Array.isArray(manifest.sourceFiles)
-      ? manifest.sourceFiles.map((s) => String(s?.name || '').toLowerCase()).filter(Boolean)
+    const isSubfolderSource = (s) =>
+      typeof s?.relativePath === 'string' && s.relativePath.includes('/');
+    const rootScopedNames = Array.isArray(manifest.sourceFiles)
+      ? manifest.sourceFiles
+          .filter((s) => !isSubfolderSource(s))
+          .map((s) => String(s?.name || '').toLowerCase())
+          .filter(Boolean)
       : [];
     if (manifest.status === 'completed' && manifest.kind !== 'analyze') {
       const out = path.basename(String(manifest.outputFileName || '')).toLowerCase();
-      if (out && outputLower.has(out)) {
-        for (const n of names) primaryEdited.add(n);
+      if (out && outputLower.has(out) && !manifest.projectFolderId) {
+        for (const n of rootScopedNames) primaryEdited.add(n);
       }
     } else if (manifest.status !== 'error') {
-      for (const n of names) inUse.add(n);
+      for (const n of rootScopedNames) inUse.add(n);
     }
   }
 

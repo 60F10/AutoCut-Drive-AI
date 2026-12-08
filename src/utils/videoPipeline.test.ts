@@ -18,6 +18,8 @@ import {
   DEFAULT_TIKTOK_OPTIONS,
   DEFAULT_WHISPER_MODEL,
   EDIT_STYLE_PRESETS,
+  IMAGE_EXTENSIONS,
+  MAX_PROJECT_IMAGES,
   MOBILE_MULTICLIP_SAFE_CLIP_LIMIT,
   MOBILE_RAM_WARNING_BYTES,
   PC_RENDER_RECOMMENDED_BYTES,
@@ -40,6 +42,7 @@ import {
   computeQueueAnalytics,
   computeScaledDimensions,
   detectDefaultExportQuality,
+  detectPendingProjects,
   detectPendingVideos,
   enforceAiPayloadBudget,
   evaluateHeavyVideoWarning,
@@ -49,12 +52,14 @@ import {
   filterEditedCuts,
   formatAnalyzeStageLabel,
   formatBytes,
+  formatDriveThumbnailUrl,
   formatDurationHuman,
   formatPcJobStatusLabel,
   formatPhaseError,
   formatSeconds,
   getDefaultTargetDurationForPreset,
   isMobileViewportOrUserAgent,
+  isSupportedImageFile,
   mergeMultiClipEditPlans,
   normalizeStylePreset,
   normalizeTikTokOptions,
@@ -1546,8 +1551,348 @@ test('SubtitleStyleProfile built-in presets, non-deletable guards, and full job 
   assert.equal(manifest.options.subtitleStyle?.popAnimation, true);
 });
 
+test('isSupportedImageFile accepts supported image extensions (including uppercase HEIC) and image/* MIME types, and rejects non-images', () => {
+  assert.equal(MAX_PROJECT_IMAGES, 20);
+  assert.ok(IMAGE_EXTENSIONS.has('.heic'));
+  assert.ok(IMAGE_EXTENSIONS.has('.heif'));
+  assert.ok(IMAGE_EXTENSIONS.has('.webp'));
 
+  assert.equal(isSupportedImageFile('IMG_0042.HEIC'), true);
+  assert.equal(isSupportedImageFile('foto.heif'), true);
+  assert.equal(isSupportedImageFile('foto.JPG'), true);
+  assert.equal(isSupportedImageFile('foto.jpeg'), true);
+  assert.equal(isSupportedImageFile('foto.png'), true);
+  assert.equal(isSupportedImageFile('foto.webp'), true);
+  assert.equal(isSupportedImageFile('sin_extension', 'image/heic'), true);
+  assert.equal(isSupportedImageFile('sin_extension', 'IMAGE/PNG'), true);
 
+  assert.equal(isSupportedImageFile('notas.txt', 'text/plain'), false);
+  assert.equal(isSupportedImageFile('notas.txt'), false);
+  assert.equal(isSupportedImageFile('clip.mp4', 'video/mp4'), false);
 
+  assert.equal(
+    formatDriveThumbnailUrl('https://lh3.googleusercontent.com/drive-storage/abc=s220'),
+    'https://lh3.googleusercontent.com/drive-storage/abc=s200'
+  );
+  assert.equal(
+    formatDriveThumbnailUrl('https://lh3.googleusercontent.com/drive-storage/abc'),
+    'https://lh3.googleusercontent.com/drive-storage/abc=s200'
+  );
+});
 
+test('detectPendingProjects ignores _ folders and video-less folders, detects alreadyEdited case-insensitively, and trims photos to 20', () => {
+  const manyPhotos = Array.from({ length: 25 }, (_, i) => {
+    const num = String(25 - i).padStart(2, '0');
+    return {
+      id: `img-${num}`,
+      name: `foto_${num}.JPG`,
+      mimeType: 'image/jpeg',
+      thumbnailLink: `https://lh3.googleusercontent.com/p/${num}=s220`,
+    };
+  });
 
+  const folders = [
+    {
+      folderId: 'sys-1',
+      folderName: '_AutoCut_Jobs',
+      files: [{ id: 'v-sys', name: 'clip.mp4', mimeType: 'video/mp4' }],
+    },
+    {
+      folderId: 'sys-2',
+      folderName: '_Borradores',
+      files: [{ id: 'v-borr', name: 'clip.mp4', mimeType: 'video/mp4' }],
+    },
+    {
+      folderId: 'proj-paella',
+      folderName: 'Paella domingo',
+      files: [
+        { id: 'v-p2', name: 'clip_02.mp4', mimeType: 'video/mp4' },
+        { id: 'v-p1', name: 'clip_01.mov', mimeType: 'video/quicktime' },
+        { id: 'i-p1', name: 'plato.HEIC', mimeType: 'image/heic' },
+      ],
+    },
+    {
+      folderId: 'proj-viaje',
+      folderName: 'Viaje Asturias',
+      files: [
+        { id: 'v-v2', name: 'video_02.mp4', mimeType: 'video/mp4' },
+        { id: 'v-v1', name: 'video_01.mp4', mimeType: 'video/mp4' },
+        { id: 'txt-1', name: 'guion.txt', mimeType: 'text/plain' },
+        ...manyPhotos,
+      ],
+    },
+    {
+      folderId: 'proj-solo-fotos',
+      folderName: 'Solo fotos',
+      files: [
+        { id: 'only-img-1', name: 'a.jpg', mimeType: 'image/jpeg' },
+        { id: 'only-img-2', name: 'b.png', mimeType: 'image/png' },
+      ],
+    },
+  ];
+
+  const rootFiles = [
+    { id: 'root-v1', name: 'suelto.mp4', mimeType: 'video/mp4' },
+    { id: 'root-img', name: 'foto_raiz.jpg', mimeType: 'image/jpeg' },
+  ];
+  const outputFiles = [
+    {
+      id: 'out-paella',
+      name: 'Paella_domingo_COMBINADO_EDITADO_COCINA.mp4',
+      mimeType: 'video/mp4',
+    },
+  ];
+
+  // Root loose video flow remains untouched (root photos ignored)
+  const rootScan = detectPendingVideos(rootFiles);
+  assert.deepEqual(
+    rootScan.pending.map((f) => f.id),
+    ['root-v1']
+  );
+
+  const projects = detectPendingProjects(folders, rootFiles, outputFiles);
+  assert.equal(projects.length, 2);
+
+  const paella = projects.find((p) => p.folderId === 'proj-paella')!;
+  assert.equal(paella.folderName, 'Paella domingo');
+  assert.equal(paella.alreadyEdited, true);
+  assert.deepEqual(
+    paella.videos.map((v) => v.name),
+    ['clip_01.mov', 'clip_02.mp4']
+  );
+  assert.deepEqual(
+    paella.images.map((i) => i.name),
+    ['plato.HEIC']
+  );
+
+  const viaje = projects.find((p) => p.folderId === 'proj-viaje')!;
+  assert.equal(viaje.alreadyEdited, false);
+  assert.deepEqual(
+    viaje.videos.map((v) => v.name),
+    ['video_01.mp4', 'video_02.mp4']
+  );
+  assert.equal(viaje.images.length, MAX_PROJECT_IMAGES);
+  assert.equal(viaje.images[0].name, 'foto_01.JPG');
+  assert.equal(viaje.images[19].name, 'foto_20.JPG');
+});
+
+test('buildAnalyzeJobManifest and buildRenderJobManifest include relativePath, imageFiles, and projectFolder metadata only when provided', () => {
+  const images = [
+    {
+      name: 'plato.HEIC',
+      driveFileId: 'img-1',
+      relativePath: 'Paella domingo/plato.HEIC',
+      mimeType: 'image/heic',
+      thumbnailLink: 'https://lh3.googleusercontent.com/thumb1=s220',
+    },
+  ];
+
+  const analyzeWithProject = buildAnalyzeJobManifest({
+    jobId: 'an_proj_1',
+    target: 'pc',
+    model: DEFAULT_GEMINI_MODEL,
+    stylePreset: 'agile_vlog',
+    tiktokOptions: DEFAULT_TIKTOK_OPTIONS,
+    projectName: 'Paella domingo',
+    projectFolderId: 'folder-paella',
+    projectFolderName: 'Paella domingo',
+    imageFiles: images,
+    sourceFiles: [
+      {
+        name: 'clip_01.mp4',
+        driveFileId: 'vid-1',
+        relativePath: 'Paella domingo/clip_01.mp4',
+      },
+      {
+        name: 'clip_02.mp4',
+        driveFileId: 'vid-2',
+        relativePath: 'Paella domingo/clip_02.mp4',
+      },
+    ],
+  });
+
+  assert.equal(analyzeWithProject.projectFolderId, 'folder-paella');
+  assert.equal(analyzeWithProject.projectFolderName, 'Paella domingo');
+  assert.equal(analyzeWithProject.sourceFiles[0].relativePath, 'Paella domingo/clip_01.mp4');
+  assert.equal(analyzeWithProject.sourceFiles[1].relativePath, 'Paella domingo/clip_02.mp4');
+  assert.deepEqual(analyzeWithProject.imageFiles, images);
+
+  const analyzePlain = buildAnalyzeJobManifest({
+    jobId: 'an_plain_1',
+    target: 'cloud',
+    model: DEFAULT_GEMINI_MODEL,
+    stylePreset: 'funny_jumpcut',
+    tiktokOptions: DEFAULT_TIKTOK_OPTIONS,
+    sourceFiles: [{ name: 'suelto.mp4', driveFileId: 'vid-root' }],
+  });
+
+  assert.equal('projectFolderId' in analyzePlain, false);
+  assert.equal('projectFolderName' in analyzePlain, false);
+  assert.equal('imageFiles' in analyzePlain, false);
+  assert.equal('relativePath' in analyzePlain.sourceFiles[0], false);
+
+  const renderWithProject = buildRenderJobManifest({
+    jobId: 'job_proj_1',
+    target: 'pc',
+    exportQuality: 'high_1080p',
+    tiktokOptions: DEFAULT_TIKTOK_OPTIONS,
+    item: {
+      id: 'project-folder-paella',
+      originalName: 'Paella domingo',
+      isMultiClip: true,
+      projectName: 'Paella domingo',
+      projectFolderId: 'folder-paella',
+      projectFolderName: 'Paella domingo',
+      imageFiles: images,
+      sourceClips: [
+        {
+          id: 'c0',
+          source: 'drive',
+          driveFileId: 'vid-1',
+          relativePath: 'Paella domingo/clip_01.mp4',
+          originalName: 'clip_01.mp4',
+          mimeType: 'video/mp4',
+          sizeBytes: 1024,
+        },
+      ],
+      analysis: {
+        etiqueta: 'COCINA',
+        titulo_interno: 'Paella del domingo',
+        duracion_objetivo_seg: 20,
+        cortes: [{ id: 'cut1', clip_index: 0, start_sec: 0, end_sec: 6, motivo: 'Inicio', enabled: true }],
+      },
+    },
+  });
+
+  assert.equal(renderWithProject.projectFolderId, 'folder-paella');
+  assert.equal(renderWithProject.projectFolderName, 'Paella domingo');
+  assert.equal(renderWithProject.sourceFiles[0].relativePath, 'Paella domingo/clip_01.mp4');
+  assert.deepEqual(renderWithProject.imageFiles, images);
+  assert.equal(renderWithProject.outputFileName, 'Paella_domingo_COMBINADO_EDITADO_COCINA.mp4');
+
+  const renderPlain = buildRenderJobManifest({
+    jobId: 'job_plain_1',
+    target: 'pc',
+    exportQuality: 'high_1080p',
+    tiktokOptions: DEFAULT_TIKTOK_OPTIONS,
+    item: {
+      id: 'drive-root-1',
+      originalName: 'suelto.mp4',
+      driveFileId: 'vid-root',
+      analysis: {
+        etiqueta: 'VLOG',
+        titulo_interno: 'Suelto',
+        duracion_objetivo_seg: 10,
+        cortes: [{ id: 'cut1', clip_index: 0, start_sec: 0, end_sec: 5, motivo: 'Inicio', enabled: true }],
+      },
+    },
+  });
+
+  assert.equal('projectFolderId' in renderPlain, false);
+  assert.equal('projectFolderName' in renderPlain, false);
+  assert.equal('imageFiles' in renderPlain, false);
+  assert.equal('relativePath' in renderPlain.sourceFiles[0], false);
+});
+
+test('cloudEditPlanToGeminiEditPlan preserves imageIndex in cuts and overlays and copies fotos only when present', () => {
+  const withPhotos = cloudEditPlanToGeminiEditPlan({
+    titulo: 'Paella del domingo',
+    etiqueta: 'COCINA',
+    gancho: 'Mira esta paella',
+    historia: 'Preparamos una paella familiar.',
+    ordenClips: [0],
+    duracionTotalSec: 12,
+    guionResultante: 'Mira esta paella\n[Foto F0 · 2.5s]',
+    revision: { coherente: true, notas: [] },
+    cortes: [
+      {
+        id: 'cut-001',
+        clip_index: 0,
+        start_sec: 0,
+        end_sec: 8,
+        funcion: 'gancho',
+        motivo: 'Gancho',
+        texto: 'Mira esta paella',
+        words: [],
+        puntuacion_interes: 9,
+      },
+      {
+        id: 'cut-002',
+        clip_index: 0,
+        imageIndex: 0,
+        start_sec: 0,
+        end_sec: 2.5,
+        funcion: 'cierre',
+        motivo: 'Foto resultado final',
+        texto: '',
+        words: [],
+        puntuacion_interes: 7,
+      },
+    ],
+    overlays: [
+      {
+        id: 'ov-001',
+        anchorCutId: 'cut-001',
+        clip_index: 0,
+        imageIndex: 1,
+        start_sec: 0,
+        end_sec: 2.2,
+        offsetSec: 2.0,
+        motivo: 'Foto detalle socarrat',
+        encuadreX: 0.68,
+      },
+    ],
+    fotos: [
+      {
+        foto_index: 0,
+        descripcion: 'Paella completa',
+        lugar: 'terraza',
+        calidad: 'ok',
+        encuadreX: 0.5,
+        uso_sugerido: 'plano',
+      },
+      {
+        foto_index: 1,
+        descripcion: 'Detalle socarrat',
+        lugar: 'mesa',
+        calidad: 'ok',
+        encuadreX: 0.68,
+        uso_sugerido: 'overlay',
+      },
+    ],
+  });
+
+  assert.equal('imageIndex' in withPhotos.cortes[0], false);
+  assert.equal(withPhotos.cortes[1].imageIndex, 0);
+  assert.equal(withPhotos.overlays?.[0].imageIndex, 1);
+  assert.equal(withPhotos.overlays?.[0].encuadreX, 0.68);
+  assert.equal(withPhotos.fotos?.length, 2);
+  assert.equal(withPhotos.fotos?.[1].descripcion, 'Detalle socarrat');
+
+  const withoutPhotos = cloudEditPlanToGeminiEditPlan({
+    titulo: 'Solo vídeo',
+    etiqueta: 'VLOG',
+    gancho: 'Hola',
+    historia: 'Historia corta.',
+    ordenClips: [0],
+    duracionTotalSec: 6,
+    guionResultante: 'Hola',
+    revision: { coherente: true, notas: [] },
+    cortes: [
+      {
+        id: 'cut-001',
+        clip_index: 0,
+        start_sec: 0,
+        end_sec: 6,
+        funcion: 'gancho',
+        motivo: 'Inicio',
+        texto: 'Hola',
+        words: [],
+        puntuacion_interes: 8,
+      },
+    ],
+  });
+
+  assert.equal('imageIndex' in withoutPhotos.cortes[0], false);
+  assert.equal('fotos' in withoutPhotos, false);
+});

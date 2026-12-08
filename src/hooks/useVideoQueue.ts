@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import type {
   ActiveView,
   AnalyticsRecord,
   AppErrorBanner,
   AppSettings,
+  DriveFileMeta,
   EditStylePreset,
   PendingDriveUpload,
+  ProjectImageFile,
   QueueItem,
   SourceClipRef,
   TikTokEditOptions,
@@ -13,6 +15,7 @@ import type {
 import {
   buildCombinedEditedFilename,
   buildEditedFilename,
+  detectPendingProjects,
   detectPendingVideos,
   evaluateHeavyVideoWarning,
   formatPhaseError,
@@ -25,8 +28,11 @@ import { createDemoAnalyticsRecords, createDemoQueueItems } from '../utils/demoD
 import { getCachedDriveToken } from '../services/googleAuth';
 import {
   DriveAuthExpiredError,
+  PC_OUTPUT_SUBFOLDER,
   downloadDriveVideo,
+  findDriveSubfolder,
   listDriveFolderFiles,
+  listDriveProjectFolders,
   uploadEditedVideoMultipart,
 } from '../services/driveApi';
 import {
@@ -96,6 +102,8 @@ interface UseVideoQueueOptions {
   tiktokOptions: TikTokEditOptions;
   accessToken: string | null;
   cloudRenderConfigured?: boolean;
+  knownOutputFilesRef?: MutableRefObject<DriveFileMeta[] | null>;
+  refreshDriveTokenSilently?: () => Promise<string | null>;
   clearAuthSession: () => void;
   refreshCacheStats: () => Promise<void>;
   onError: (error: string | AppErrorBanner | null) => void;
@@ -111,6 +119,8 @@ export function useVideoQueue({
   tiktokOptions,
   accessToken,
   cloudRenderConfigured = false,
+  knownOutputFilesRef,
+  refreshDriveTokenSilently,
   clearAuthSession,
   refreshCacheStats,
   onError,
@@ -346,13 +356,41 @@ export function useVideoQueue({
     setIsScanning(true);
     logInfo('Drive', 'Escaneando carpeta de Google Drive');
     try {
-      const files = await listDriveFolderFiles(settings.folderId, token);
+      const fetchOutputFiles = async (): Promise<DriveFileMeta[]> => {
+        if (knownOutputFilesRef?.current) {
+          return knownOutputFilesRef.current;
+        }
+        try {
+          const outputFolderId = await findDriveSubfolder(
+            settings.folderId,
+            PC_OUTPUT_SUBFOLDER,
+            token
+          );
+          if (!outputFolderId) return [];
+          return await listDriveFolderFiles(outputFolderId, token);
+        } catch (err) {
+          if (err instanceof DriveAuthExpiredError) throw err;
+          return [];
+        }
+      };
+
+      const [files, projectFolders, outputFiles] = await Promise.all([
+        listDriveFolderFiles(settings.folderId, token),
+        listDriveProjectFolders(settings.folderId, token, refreshDriveTokenSilently),
+        fetchOutputFiles(),
+      ]);
+
       const { pending, alreadyEditedSources } = detectPendingVideos(files);
-      setAlreadyEditedCount(alreadyEditedSources.length);
+      const scannedProjects = detectPendingProjects(projectFolders, files, outputFiles);
+      const pendingProjects = scannedProjects.filter((p) => !p.alreadyEdited);
+      const alreadyEditedProjects = scannedProjects.filter((p) => p.alreadyEdited);
+
+      setAlreadyEditedCount(alreadyEditedSources.length + alreadyEditedProjects.length);
       setLastScanTime(Date.now());
       logInfo('Drive', 'Escaneo completado', {
         pendientes: pending.length,
-        yaEditados: alreadyEditedSources.length,
+        proyectosPendientes: pendingProjects.length,
+        yaEditados: alreadyEditedSources.length + alreadyEditedProjects.length,
         totalDrive: files.length,
       });
 
@@ -360,6 +398,62 @@ export function useVideoQueue({
         const existingDriveIds = new Set(
           prev.filter((i) => i.driveFileId).map((i) => i.driveFileId as string)
         );
+        const existingProjectFolderIds = new Set(
+          prev.filter((i) => i.projectFolderId).map((i) => i.projectFolderId as string)
+        );
+
+        const now = Date.now();
+        const newlyDetectedProjects: QueueItem[] = pendingProjects
+          .filter((project) => !existingProjectFolderIds.has(project.folderId))
+          .map((project) => {
+            const sourceClips: SourceClipRef[] = project.videos.map((video, idx) => ({
+              id: `project-${project.folderId}-clip-${idx}-${video.id}`,
+              source: 'drive',
+              driveFileId: video.id,
+              relativePath: `${project.folderName}/${video.name}`,
+              modifiedTime: video.modifiedTime,
+              originalName: video.name,
+              mimeType: video.mimeType || 'video/mp4',
+              sizeBytes: Number(video.size) || 0,
+            }));
+
+            const imageFiles: ProjectImageFile[] = project.images.map((img) => ({
+              name: img.name,
+              driveFileId: img.id,
+              relativePath: `${project.folderName}/${img.name}`,
+              mimeType: img.mimeType || 'image/jpeg',
+              ...(img.modifiedTime ? { modifiedTime: img.modifiedTime } : {}),
+              ...(img.thumbnailLink ? { thumbnailLink: img.thumbnailLink } : {}),
+            }));
+
+            const totalSizeBytes = sourceClips.reduce((sum, clip) => sum + clip.sizeBytes, 0);
+            const photoSummary =
+              imageFiles.length > 0
+                ? ` · ${imageFiles.length} ${imageFiles.length === 1 ? 'foto' : 'fotos'}`
+                : '';
+
+            return {
+              id: `project-${project.folderId}`,
+              source: 'drive',
+              isMultiClip: true,
+              projectName: project.folderName,
+              projectFolderId: project.folderId,
+              projectFolderName: project.folderName,
+              originalName: project.folderName,
+              mimeType: 'video/mp4',
+              sizeBytes: totalSizeBytes,
+              modifiedTime: project.videos[0]?.modifiedTime,
+              sourceClips,
+              ...(imageFiles.length > 0 ? { imageFiles } : {}),
+              stage: 'pending',
+              stageDetail: `Proyecto en carpeta (${sourceClips.length} ${
+                sourceClips.length === 1 ? 'vídeo' : 'vídeos'
+              }${photoSummary})`,
+              progress: 0,
+              lastUpdated: now,
+            };
+          });
+
         const newlyDetected: QueueItem[] = pending
           .filter((file) => !existingDriveIds.has(file.id))
           .map((file) => ({
@@ -373,9 +467,10 @@ export function useVideoQueue({
             stage: 'pending',
             stageDetail: 'Detectado en Google Drive sin versión _EDITADO',
             progress: 0,
-            lastUpdated: Date.now(),
+            lastUpdated: now,
           }));
-        return [...newlyDetected, ...prev];
+
+        return [...newlyDetectedProjects, ...newlyDetected, ...prev];
       });
     } catch (err) {
       if (err instanceof DriveAuthExpiredError) {
@@ -391,7 +486,15 @@ export function useVideoQueue({
     } finally {
       setIsScanning(false);
     }
-  }, [accessToken, settings.folderId, clearAuthSession, onError, onNavigateView]);
+  }, [
+    accessToken,
+    settings.folderId,
+    knownOutputFilesRef,
+    refreshDriveTokenSilently,
+    clearAuthSession,
+    onError,
+    onNavigateView,
+  ]);
 
   // Automatic folder watch timer when enabled (tab open)
   useEffect(() => {

@@ -14,6 +14,7 @@ import type {
   AnalyzeCoverageMode,
   AnalyzeDurationPresetChoice,
   AppErrorBanner,
+  DriveFileMeta,
 } from './types';
 import {
   parseHumanReadableApiError,
@@ -134,6 +135,8 @@ export default function App() {
     clearAuthSession,
   } = useGoogleDriveAuth({ onError: reportError });
 
+  const knownOutputFilesRef = useRef<DriveFileMeta[] | null>(null);
+
   const queue = useVideoQueue({
     settings,
     persistSettings,
@@ -142,6 +145,8 @@ export default function App() {
     tiktokOptions,
     accessToken,
     cloudRenderConfigured,
+    knownOutputFilesRef,
+    refreshDriveTokenSilently,
     clearAuthSession,
     refreshCacheStats,
     onError: reportError,
@@ -233,6 +238,9 @@ export default function App() {
     clearAuthSession,
     onError: reportError,
   });
+
+  knownOutputFilesRef.current =
+    pcRender.lastPcSyncTime !== null ? pcRender.pcOutputs : null;
 
   const handleCopyDiagnosticReport = useCallback(async (): Promise<boolean> => {
     const items = queue.itemsRef.current;
