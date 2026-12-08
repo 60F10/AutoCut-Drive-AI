@@ -41,6 +41,7 @@ import {
   orchestrateAnalyzeJob,
   parseWhisperDeviceLine,
 } from './analyze-core.mjs';
+import { prepareProjectImages } from './image-core.mjs';
 import {
   CLEANUP_INTERVAL_MS,
   COMMANDS_DIR_NAME,
@@ -548,6 +549,18 @@ async function writeLocalCachedTranscript(cacheDir, driveFileId, modifiedTime, t
   }
 }
 
+export function resolveProjectImagesWorkDir(workDir, manifest) {
+  const rawKey = String(
+    manifest?.projectFolderId ||
+      manifest?.projectFolderName ||
+      manifest?.queueItemId ||
+      manifest?.jobId ||
+      'project'
+  );
+  const safeKey = rawKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'project';
+  return path.join(workDir, `autocut_images_${safeKey}`);
+}
+
 async function processAnalyzeJob({
   jobFilePath,
   manifest,
@@ -598,11 +611,14 @@ async function processAnalyzeJob({
       ? 'small'
       : defaultWhisperModel || 'medium';
 
+  const imagesCacheDir = resolveProjectImagesWorkDir(runtimeConfig.workDir, claimedManifest);
+
   try {
     await orchestrateAnalyzeJob({
       manifest: claimedManifest,
       target: 'pc',
       workDir: tempWorkDir,
+      imagesWorkDir: imagesCacheDir,
       apiKey: geminiApiKey,
       missingApiKeyMessage:
         '[Análisis IA] Falta GEMINI_API_KEY en worker/.env.local del PC.',
@@ -695,6 +711,7 @@ async function processRenderJob({
   driveDir,
   outputDir,
   ffmpegBin,
+  pythonBin,
   encoder,
   zscaleAvailable,
 }) {
@@ -791,10 +808,36 @@ async function processRenderJob({
       }
     }
 
+    let preparedImages = [];
+    if (Array.isArray(claimedManifest.imageFiles) && claimedManifest.imageFiles.length > 0) {
+      const resolvedImageEntries = [];
+      for (let i = 0; i < claimedManifest.imageFiles.length; i += 1) {
+        const img = claimedManifest.imageFiles[i];
+        const imgName = String(img?.name || `foto_${i}`);
+        const found = await resolveSourceFilePath(driveDir, imgName, img?.relativePath);
+        resolvedImageEntries.push({
+          index: i,
+          name: imgName,
+          driveFileId: img?.driveFileId,
+          modifiedTime: img?.modifiedTime,
+          path: found || null,
+          ...(found ? {} : { error: 'archivo no encontrado en la carpeta sincronizada de Drive' }),
+        });
+      }
+      const imagesCacheDir = resolveProjectImagesWorkDir(runtimeConfig.workDir, claimedManifest);
+      preparedImages = await prepareProjectImages({
+        imagePaths: resolvedImageEntries,
+        workDir: imagesCacheDir,
+        pythonBin: pythonBin || process.env.AUTOCUT_PYTHON_BIN || 'python3',
+        env: buildWhisperEnv(),
+      });
+    }
+
     // Preserve exact render-core.mjs invocation and encoder args (NVENC / libx264)
     const tempFinalPath = await renderJob({
       manifest: claimedManifest,
       sourcePaths: resolvedPaths,
+      imagePaths: preparedImages,
       workDir: tempWorkDir,
       ffmpegBin,
       zscaleAvailable,
@@ -927,6 +970,7 @@ async function scanAndProcessPending({
           driveDir,
           outputDir,
           ffmpegBin,
+          pythonBin,
           encoder,
           zscaleAvailable,
         });

@@ -36,6 +36,7 @@ import {
   normalizeWhisperDevice,
   orchestrateAnalyzeJob,
 } from './analyze-core.mjs';
+import { prepareProjectImages } from './image-core.mjs';
 
 export { buildTranscriptCacheFilename };
 
@@ -841,12 +842,65 @@ async function processCloudJob({ tokenManager, jobFileId, manifest, outputFolder
       preparedFontsDir = await downloadCloudStyleFonts(tokenManager, rootFolderId, workDir, jobId);
     }
 
+    let preparedImages = [];
+    const manifestImages = Array.isArray(claimedManifest.imageFiles)
+      ? claimedManifest.imageFiles
+      : Array.isArray(manifest.imageFiles)
+      ? manifest.imageFiles
+      : [];
+    if (manifestImages.length > 0) {
+      const rawImagesDir = path.join(workDir, 'raw_images');
+      await fsp.mkdir(rawImagesDir, { recursive: true });
+      const rawImageEntries = [];
+      for (let i = 0; i < manifestImages.length; i += 1) {
+        const img = manifestImages[i];
+        const imgName = String(img?.name || `foto_${i}`);
+        if (!img?.driveFileId || typeof img.driveFileId !== 'string') {
+          rawImageEntries.push({
+            index: i,
+            name: imgName,
+            modifiedTime: img?.modifiedTime,
+            path: null,
+            error: 'falta driveFileId',
+          });
+          continue;
+        }
+        const ext = path.extname(imgName).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
+        const localImgPath = path.join(rawImagesDir, `foto_${String(i).padStart(3, '0')}${ext}`);
+        try {
+          await streamDownloadDriveFile(tokenManager, img.driveFileId, localImgPath);
+          rawImageEntries.push({
+            index: i,
+            name: imgName,
+            driveFileId: img.driveFileId,
+            modifiedTime: img?.modifiedTime,
+            path: localImgPath,
+          });
+        } catch (dlErr) {
+          rawImageEntries.push({
+            index: i,
+            name: imgName,
+            driveFileId: img.driveFileId,
+            modifiedTime: img?.modifiedTime,
+            path: null,
+            error: dlErr instanceof Error ? dlErr.message : String(dlErr),
+          });
+        }
+      }
+      preparedImages = await prepareProjectImages({
+        imagePaths: rawImageEntries,
+        workDir: path.join(workDir, 'images'),
+        pythonBin: process.env.AUTOCUT_PYTHON_BIN || 'python3',
+      });
+    }
+
     const tRenderStart = Date.now();
     let finalLocalPath;
     try {
       finalLocalPath = await renderJob({
-        manifest,
+        manifest: claimedManifest,
         sourcePaths,
+        imagePaths: preparedImages,
         workDir,
         ffmpegBin: process.env.AUTOCUT_FFMPEG_BIN || 'ffmpeg',
         ffprobeBin: process.env.AUTOCUT_FFPROBE_BIN || undefined,

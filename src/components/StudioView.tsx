@@ -16,6 +16,7 @@ import {
   Eye,
   EyeOff,
   Film,
+  Image as ImageIcon,
   Loader2,
   Monitor,
   Pause,
@@ -54,11 +55,14 @@ import {
   evaluateMultiClipMobileRamProtection,
   filterEditedCuts,
   formatBytes,
+  formatDriveThumbnailUrl,
   formatPcJobStatusLabel,
   formatSeconds,
   getBaseName,
   inferAnalyzeDurationChoice,
   isMobileViewportOrUserAgent,
+  LOCAL_PHOTO_RENDER_ERROR,
+  planHasPhotoAssets,
   remapSubtitlesToFinalTimeline,
   resolveAnalyzeDurationChoice,
   shouldRecommendPcRender,
@@ -527,10 +531,25 @@ export function StudioView({
     plan.cortes.reduce((max, c) => Math.max(max, (c.clip_index ?? 0) + 1), 0),
     1
   );
-  const usedClipsCount = new Set(plan.cortes.map((c) => Math.max(0, c.clip_index ?? 0))).size;
+  const usedClipsCount = new Set(
+    plan.cortes
+      .filter((c) => !(Number.isInteger(c.imageIndex) && (c.imageIndex as number) >= 0))
+      .map((c) => Math.max(0, c.clip_index ?? 0))
+  ).size;
   const discardedClips = plan.clipsDescartados ?? [];
+  const hasPlanPhotos = planHasPhotoAssets(plan);
+  const hasLocalRenderPhotoBlock = hasPlanPhotos || (currentItem.imageFiles?.length ?? 0) > 0;
   const activeDemoCut =
     enabledCuts.find((c) => c.id === activeCutId) ?? enabledCuts[demoCutIndex] ?? plan.cortes[0];
+  const activeCutIsPhoto = Boolean(
+    activeDemoCut &&
+      Number.isInteger(activeDemoCut.imageIndex) &&
+      (activeDemoCut.imageIndex as number) >= 0
+  );
+  const activePhotoAsset = activeCutIsPhoto
+    ? currentItem.imageFiles?.[activeDemoCut!.imageIndex as number]
+    : undefined;
+  const activePhotoPreviewUrl = formatDriveThumbnailUrl(activePhotoAsset?.thumbnailLink, 800);
 
   const getClipDisplayLabel = (clipIndex: number): { short: string; name?: string } => {
     const safeIdx = Math.max(0, clipIndex || 0);
@@ -558,8 +577,12 @@ export function StudioView({
     } else if (videoRef.current && currentItem.rawUrl && !currentItem.editedUrl) {
       const cut = plan.cortes.find((c) => c.id === cutId);
       if (cut) {
-        videoRef.current.currentTime = cut.start_sec;
-        videoRef.current.play().catch(() => {});
+        if (Number.isInteger(cut.imageIndex) && (cut.imageIndex as number) >= 0) {
+          videoRef.current.pause();
+        } else {
+          videoRef.current.currentTime = cut.start_sec;
+          videoRef.current.play().catch(() => {});
+        }
       }
     }
   };
@@ -667,6 +690,66 @@ export function StudioView({
                   playsInline
                   className="h-full w-full object-contain bg-black"
                 />
+              ) : activeCutIsPhoto && activeDemoCut ? (
+                <div
+                  data-testid="studio-photo-preview"
+                  className="relative flex h-full w-full flex-col justify-between bg-[#05060a]"
+                >
+                  {activePhotoPreviewUrl ? (
+                    <img
+                      src={activePhotoPreviewUrl}
+                      alt={activePhotoAsset?.name || `Foto F${activeDemoCut.imageIndex}`}
+                      referrerPolicy="no-referrer"
+                      className="absolute inset-0 h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-gradient-to-b from-[#0e1424] via-[#080a12] to-[#05060a] p-4 text-center">
+                      <ImageIcon className="h-10 w-10 text-[#00f0ff]" />
+                      <p className="font-mono text-xs text-[#C8D7EC] break-all">
+                        {activePhotoAsset?.name || `Foto F${activeDemoCut.imageIndex}`}
+                      </p>
+                    </div>
+                  )}
+                  <div className="relative z-10 flex items-center justify-between bg-gradient-to-b from-black/80 via-black/45 to-transparent px-3 py-2.5 text-[11px] font-mono">
+                    <span className="inline-flex items-center gap-1 rounded-sm border border-[#00f0ff]/60 bg-[#05060a]/80 px-1.5 py-0.5 font-semibold text-[#00f0ff]">
+                      <ImageIcon className="h-3 w-3" />
+                      Foto F{activeDemoCut.imageIndex}
+                    </span>
+                    <span className="tabular-nums text-[#fcee0a]">
+                      {Math.max(0, activeDemoCut.end_sec - activeDemoCut.start_sec).toFixed(1)}s
+                    </span>
+                  </div>
+                  <div className="relative z-10 space-y-2 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-3 pb-3 pt-8">
+                    {activePhotoAsset?.name && (
+                      <p className="font-mono text-[10px] text-[#C8D7EC] truncate">
+                        {activePhotoAsset.name}
+                      </p>
+                    )}
+                    <p className="text-[11px] leading-snug text-[#EEF5FF] line-clamp-2">
+                      {activeDemoCut.motivo}
+                    </p>
+                    {!currentItem.rawUrl && (
+                      <button
+                        type="button"
+                        disabled={enabledCuts.length === 0}
+                        onClick={() => setDemoPlaying((prev) => !prev)}
+                        className="flex w-full min-h-[36px] items-center justify-center gap-2 rounded-md border border-[#00f0ff]/45 bg-[#05060a]/85 px-3 py-1.5 text-xs font-medium text-[#00f0ff] hover:bg-[#00f0ff]/20 disabled:opacity-40 transition-colors"
+                      >
+                        {demoPlaying ? (
+                          <>
+                            <Pause className="h-3.5 w-3.5" />
+                            Pausar vista previa
+                          </>
+                        ) : (
+                          <>
+                            <Play className="h-3.5 w-3.5 fill-current" />
+                            Simular secuencia de cortes
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
               ) : currentItem.rawUrl ? (
                 <video
                   ref={videoRef}
@@ -1318,7 +1401,7 @@ export function StudioView({
                         </button>
                         {hasRealSource &&
                           enabledCuts.length > 0 &&
-                          (currentItem.imageFiles?.length ?? 0) === 0 && (
+                          !hasLocalRenderPhotoBlock && (
                             <button
                               type="button"
                               data-testid="studio-switch-720p-and-render-btn"
@@ -1337,38 +1420,36 @@ export function StudioView({
                     </div>
                   )}
 
-                  {(() => {
-                    const hasProjectPhotos = (currentItem.imageFiles?.length ?? 0) > 0;
-                    return (
-                      <button
-                        type="button"
-                        data-testid="studio-render-final-btn"
-                        onClick={() => onRerenderItem(currentItem.id)}
-                        disabled={
-                          hasProjectPhotos || isRendering || enabledCuts.length === 0 || !hasRealSource
-                        }
-                        title={
-                          hasProjectPhotos
-                            ? 'Proyecto con fotos: usa el PC o la nube'
-                            : !hasRealSource
-                            ? 'Disponible para vídeos reales descargados de Drive o cargados localmente'
-                            : 'Renderizado local con FFmpeg.wasm (recomendado solo para clips cortos)'
-                        }
-                        className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-md border border-[#fcee0a]/35 bg-[#fcee0a]/[0.08] px-3 text-xs font-semibold text-[#FEF08A] hover:bg-[#fcee0a]/15 hover:border-[#fcee0a]/65 disabled:opacity-45 transition-colors whitespace-nowrap"
-                      >
-                        {isRendering ? (
-                          <RefreshCw className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <Smartphone className="h-4 w-4" />
-                        )}
-                        {hasProjectPhotos
-                          ? 'Proyecto con fotos: usa el PC o la nube'
-                          : isPendingFinalRender
-                          ? `Renderizar en este móvil (${enabledCuts.length})`
-                          : `Re-renderizar en este móvil (${enabledCuts.length})`}
-                      </button>
-                    );
-                  })()}
+                  <button
+                    type="button"
+                    data-testid="studio-render-final-btn"
+                    onClick={() => onRerenderItem(currentItem.id)}
+                    disabled={
+                      hasLocalRenderPhotoBlock ||
+                      isRendering ||
+                      enabledCuts.length === 0 ||
+                      !hasRealSource
+                    }
+                    title={
+                      hasLocalRenderPhotoBlock
+                        ? LOCAL_PHOTO_RENDER_ERROR
+                        : !hasRealSource
+                        ? 'Disponible para vídeos reales descargados de Drive o cargados localmente'
+                        : 'Renderizado local con FFmpeg.wasm (recomendado solo para clips cortos)'
+                    }
+                    className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-md border border-[#fcee0a]/35 bg-[#fcee0a]/[0.08] px-3 text-xs font-semibold text-[#FEF08A] hover:bg-[#fcee0a]/15 hover:border-[#fcee0a]/65 disabled:opacity-45 transition-colors whitespace-nowrap"
+                  >
+                    {isRendering ? (
+                      <RefreshCw className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Smartphone className="h-4 w-4" />
+                    )}
+                    {hasLocalRenderPhotoBlock
+                      ? LOCAL_PHOTO_RENDER_ERROR
+                      : isPendingFinalRender
+                      ? `Renderizar en este móvil (${enabledCuts.length})`
+                      : `Re-renderizar en este móvil (${enabledCuts.length})`}
+                  </button>
                 </div>
               )}
             </div>
@@ -1779,35 +1860,42 @@ export function StudioView({
                     />
                   );
                 })}
-              {plan.cortes.map((cut) => {
+              {plan.cortes.map((cut, cutOrderIdx) => {
+                const isPhoto = Number.isInteger(cut.imageIndex) && (cut.imageIndex as number) >= 0;
                 const clipIdx = currentItem.isMultiClip ? Math.max(0, cut.clip_index ?? 0) : 0;
                 const clipOffset = timelineMeta.clipOffsets[clipIdx] ?? 0;
-                const leftPct = Math.min(
-                  99,
-                  ((clipOffset + cut.start_sec) / timelineMeta.totalSec) * 100
-                );
+                const cutDur = Math.max(0.15, cut.end_sec - cut.start_sec);
+                const leftPct = isPhoto
+                  ? Math.min(96, (cutOrderIdx / Math.max(1, plan.cortes.length)) * 100)
+                  : Math.min(99, ((clipOffset + cut.start_sec) / timelineMeta.totalSec) * 100);
                 const widthPct = Math.max(
-                  1.2,
-                  Math.min(
-                    100 - leftPct,
-                    ((cut.end_sec - cut.start_sec) / timelineMeta.totalSec) * 100
-                  )
+                  1.5,
+                  Math.min(100 - leftPct, (cutDur / timelineMeta.totalSec) * 100)
                 );
                 const isSelected = activeCutId === cut.id;
-                const clipTag = currentItem.isMultiClip ? `Clip ${clipIdx + 1} · ` : '';
+                const clipTag = isPhoto
+                  ? `Foto F${cut.imageIndex} · `
+                  : currentItem.isMultiClip
+                  ? `Clip ${clipIdx + 1} · `
+                  : '';
+                const rangeLabel = isPhoto
+                  ? `${cutDur.toFixed(1)}s`
+                  : `${formatSeconds(cut.start_sec)} – ${formatSeconds(cut.end_sec)}`;
                 return (
                   <button
                     key={cut.id}
                     type="button"
                     onClick={() => handleJumpToCut(cut.id)}
-                    title={`${clipTag}${formatSeconds(cut.start_sec)} – ${formatSeconds(cut.end_sec)}`}
-                    aria-label={`Ir al corte ${clipTag}${formatSeconds(cut.start_sec)} a ${formatSeconds(cut.end_sec)}`}
+                    title={`${clipTag}${rangeLabel}`}
+                    aria-label={`Ir al corte ${clipTag}${rangeLabel}`}
                     style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                     className={`absolute top-1 bottom-1 rounded-[2px] transition-opacity ${
                       !cut.enabled
                         ? 'bg-white/[0.12] opacity-35'
                         : isSelected
                         ? 'bg-[#00f0ff] ring-1 ring-white shadow-[0_0_10px_rgba(0,240,255,0.6)]'
+                        : isPhoto
+                        ? 'bg-[#38bdf8] hover:bg-[#7dd3fc]'
                         : 'bg-[#ff2a85] hover:bg-[#ff5c9f]'
                     }`}
                   />
@@ -1851,6 +1939,13 @@ export function StudioView({
               const clipDuration = Math.max(0, cut.end_sec - cut.start_sec);
               const isFocused = activeCutId === cut.id;
               const score = cut.puntuacion_interes ?? 8;
+              const isPhotoCut =
+                Number.isInteger(cut.imageIndex) && (cut.imageIndex as number) >= 0;
+              const photoAsset = isPhotoCut
+                ? currentItem.imageFiles?.[cut.imageIndex as number]
+                : undefined;
+              const photoThumbUrl = formatDriveThumbnailUrl(photoAsset?.thumbnailLink, 200);
+              const photoDurationSteps = [1.5, 2.0, 2.5, 3.0];
 
               return (
                 <div
@@ -1871,6 +1966,37 @@ export function StudioView({
                     />
                   </label>
 
+                  {/* Photo thumbnail when this timeline cut is a project photo */}
+                  {isPhotoCut && (
+                    <button
+                      type="button"
+                      onClick={() => handleJumpToCut(cut.id)}
+                      title={photoAsset?.name || `Foto F${cut.imageIndex}`}
+                      className="shrink-0 rounded-sm overflow-hidden border border-[#00f0ff]/45 bg-[#05060a]"
+                    >
+                      {photoThumbUrl ? (
+                        <img
+                          src={photoThumbUrl}
+                          alt={photoAsset?.name || `Foto F${cut.imageIndex}`}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          data-testid={`cut-photo-thumb-${index}`}
+                          className="h-14 w-11 object-cover bg-[#05060a]"
+                        />
+                      ) : (
+                        <div
+                          data-testid={`cut-photo-thumb-${index}`}
+                          className="flex h-14 w-11 flex-col items-center justify-center gap-0.5 bg-[#00f0ff]/10 text-[#00f0ff]"
+                        >
+                          <ImageIcon className="h-4 w-4" />
+                          <span className="font-mono text-[9px] font-semibold">
+                            F{cut.imageIndex}
+                          </span>
+                        </div>
+                      )}
+                    </button>
+                  )}
+
                   {/* Cut Info + Timing Controls */}
                   <div className="flex-1 min-w-0 space-y-2">
                     <div className="flex items-start justify-between gap-2">
@@ -1886,9 +2012,20 @@ export function StudioView({
                               cut.enabled ? 'text-[#00f0ff]' : 'text-[#5A6C86] line-through'
                             }`}
                           >
-                            {String(index + 1).padStart(2, '0')}. {formatSeconds(cut.start_sec)} –{' '}
-                            {formatSeconds(cut.end_sec)}
+                            {isPhotoCut
+                              ? `${String(index + 1).padStart(2, '0')}. ${clipDuration.toFixed(1)}s`
+                              : `${String(index + 1).padStart(2, '0')}. ${formatSeconds(cut.start_sec)} – ${formatSeconds(cut.end_sec)}`}
                           </span>
+
+                          {isPhotoCut && (
+                            <span
+                              data-testid={`cut-photo-badge-${index}`}
+                              className="inline-flex items-center gap-1 rounded-sm border border-[#00f0ff]/55 bg-[#00f0ff]/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[#7df7ff]"
+                            >
+                              <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
+                              Foto
+                            </span>
+                          )}
 
                           {cut.funcion && CUT_FUNCTION_META[cut.funcion] && (
                             <span
@@ -1914,14 +2051,24 @@ export function StudioView({
                             {score}/10
                           </span>
 
-                          {currentItem.isMultiClip && (
+                          {isPhotoCut ? (
                             <span
-                              data-testid={`cut-clip-label-${index}`}
-                              className="font-mono text-[11px] font-medium text-[#ff85b8] truncate max-w-[180px]"
-                              title={getClipDisplayLabel(cut.clip_index).name}
+                              data-testid={`cut-photo-label-${index}`}
+                              className="font-mono text-[11px] font-medium text-[#7df7ff] truncate max-w-[180px]"
+                              title={photoAsset?.name || `Foto F${cut.imageIndex}`}
                             >
-                              {getClipDisplayLabel(cut.clip_index).short}
+                              {photoAsset?.name || `Foto F${cut.imageIndex}`}
                             </span>
+                          ) : (
+                            currentItem.isMultiClip && (
+                              <span
+                                data-testid={`cut-clip-label-${index}`}
+                                className="font-mono text-[11px] font-medium text-[#ff85b8] truncate max-w-[180px]"
+                                title={getClipDisplayLabel(cut.clip_index).name}
+                              >
+                                {getClipDisplayLabel(cut.clip_index).short}
+                              </span>
+                            )
                           )}
                         </div>
                         {cut.texto && (
@@ -1980,110 +2127,174 @@ export function StudioView({
                       </div>
                     </div>
 
-                    {/* Fine Start/End Timing Controls */}
-                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                      <div className="inline-flex items-center gap-1 rounded-sm border border-[#00f0ff]/18 bg-[#05060a] px-2 py-1">
-                        <label
-                          htmlFor={`cut-start-${cut.id}`}
-                          className="font-mono text-[10px] text-[#8EA2BD]"
-                        >
-                          Inicio
-                        </label>
+                    {/* Fine Timing Controls: Photo Duration Stepper (1.5..3.0s in 0.5s steps) vs Video Start/End */}
+                    {isPhotoCut ? (
+                      <div
+                        data-testid={`cut-photo-duration-${index}`}
+                        className="flex flex-wrap items-center gap-1.5 pt-0.5"
+                      >
+                        <span className="font-mono text-[10px] text-[#8EA2BD] mr-1">
+                          Duración foto
+                        </span>
                         <button
                           type="button"
-                          disabled={isRendering}
-                          aria-label={`Restar 0.5s al inicio del corte ${index + 1}`}
+                          disabled={isRendering || clipDuration <= 1.5}
+                          aria-label={`Restar 0.5s a la foto ${index + 1}`}
                           onClick={() =>
                             onUpdateCutTiming(currentItem.id, cut.id, {
-                              start_sec: cut.start_sec - 0.5,
+                              start_sec: 0,
+                              end_sec: Math.max(1.5, clipDuration - 0.5),
                             })
                           }
-                          className="px-1 font-mono text-[11px] text-[#8EA2BD] hover:text-[#00f0ff] disabled:opacity-30"
+                          className="h-6 w-6 rounded-sm border border-[#00f0ff]/20 bg-[#05060a] font-mono text-[11px] text-[#8EA2BD] hover:border-[#00f0ff] hover:text-[#00f0ff] disabled:opacity-30"
                         >
                           −
                         </button>
-                        <input
-                          id={`cut-start-${cut.id}`}
-                          data-testid={`cut-start-input-${index}`}
-                          type="number"
-                          step="0.1"
-                          min="0"
-                          disabled={isRendering}
-                          value={Number(cut.start_sec.toFixed(1))}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            if (Number.isFinite(val)) {
-                              onUpdateCutTiming(currentItem.id, cut.id, { start_sec: val });
-                            }
-                          }}
-                          className="w-14 bg-transparent text-center font-mono text-[11px] tabular-nums text-[#EEF5FF] focus:outline-none"
-                        />
+                        {photoDurationSteps.map((stepSec) => {
+                          const isCurrentStep = Math.abs(clipDuration - stepSec) < 0.05;
+                          return (
+                            <button
+                              key={stepSec}
+                              type="button"
+                              disabled={isRendering}
+                              aria-pressed={isCurrentStep}
+                              data-testid={`cut-photo-dur-${index}-${stepSec.toFixed(1)}`}
+                              onClick={() =>
+                                onUpdateCutTiming(currentItem.id, cut.id, {
+                                  start_sec: 0,
+                                  end_sec: stepSec,
+                                })
+                              }
+                              className={`h-6 rounded-sm border px-2 font-mono text-[11px] tabular-nums transition-colors ${
+                                isCurrentStep
+                                  ? 'border-[#00f0ff] bg-[#00f0ff]/18 font-semibold text-[#00f0ff]'
+                                  : 'border-[#00f0ff]/18 bg-[#05060a] text-[#8EA2BD] hover:border-[#00f0ff]/45 hover:text-[#EEF5FF]'
+                              }`}
+                            >
+                              {stepSec.toFixed(1).replace('.', ',')} s
+                            </button>
+                          );
+                        })}
                         <button
                           type="button"
-                          disabled={isRendering}
-                          aria-label={`Sumar 0.5s al inicio del corte ${index + 1}`}
+                          disabled={isRendering || clipDuration >= 3.0}
+                          aria-label={`Sumar 0.5s a la foto ${index + 1}`}
                           onClick={() =>
                             onUpdateCutTiming(currentItem.id, cut.id, {
-                              start_sec: cut.start_sec + 0.5,
+                              start_sec: 0,
+                              end_sec: Math.min(3.0, clipDuration + 0.5),
                             })
                           }
-                          className="px-1 font-mono text-[11px] text-[#8EA2BD] hover:text-[#00f0ff] disabled:opacity-30"
+                          className="h-6 w-6 rounded-sm border border-[#00f0ff]/20 bg-[#05060a] font-mono text-[11px] text-[#8EA2BD] hover:border-[#00f0ff] hover:text-[#00f0ff] disabled:opacity-30"
                         >
                           +
                         </button>
                       </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <div className="inline-flex items-center gap-1 rounded-sm border border-[#00f0ff]/18 bg-[#05060a] px-2 py-1">
+                          <label
+                            htmlFor={`cut-start-${cut.id}`}
+                            className="font-mono text-[10px] text-[#8EA2BD]"
+                          >
+                            Inicio
+                          </label>
+                          <button
+                            type="button"
+                            disabled={isRendering}
+                            aria-label={`Restar 0.5s al inicio del corte ${index + 1}`}
+                            onClick={() =>
+                              onUpdateCutTiming(currentItem.id, cut.id, {
+                                start_sec: cut.start_sec - 0.5,
+                              })
+                            }
+                            className="px-1 font-mono text-[11px] text-[#8EA2BD] hover:text-[#00f0ff] disabled:opacity-30"
+                          >
+                            −
+                          </button>
+                          <input
+                            id={`cut-start-${cut.id}`}
+                            data-testid={`cut-start-input-${index}`}
+                            type="number"
+                            step="0.1"
+                            min="0"
+                            disabled={isRendering}
+                            value={Number(cut.start_sec.toFixed(1))}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value);
+                              if (Number.isFinite(val)) {
+                                onUpdateCutTiming(currentItem.id, cut.id, { start_sec: val });
+                              }
+                            }}
+                            className="w-14 bg-transparent text-center font-mono text-[11px] tabular-nums text-[#EEF5FF] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={isRendering}
+                            aria-label={`Sumar 0.5s al inicio del corte ${index + 1}`}
+                            onClick={() =>
+                              onUpdateCutTiming(currentItem.id, cut.id, {
+                                start_sec: cut.start_sec + 0.5,
+                              })
+                            }
+                            className="px-1 font-mono text-[11px] text-[#8EA2BD] hover:text-[#00f0ff] disabled:opacity-30"
+                          >
+                            +
+                          </button>
+                        </div>
 
-                      <div className="inline-flex items-center gap-1 rounded-sm border border-[#00f0ff]/18 bg-[#05060a] px-2 py-1">
-                        <label
-                          htmlFor={`cut-end-${cut.id}`}
-                          className="font-mono text-[10px] text-[#8EA2BD]"
-                        >
-                          Fin
-                        </label>
-                        <button
-                          type="button"
-                          disabled={isRendering}
-                          aria-label={`Restar 0.5s al fin del corte ${index + 1}`}
-                          onClick={() =>
-                            onUpdateCutTiming(currentItem.id, cut.id, {
-                              end_sec: cut.end_sec - 0.5,
-                            })
-                          }
-                          className="px-1 font-mono text-[11px] text-[#8EA2BD] hover:text-[#00f0ff] disabled:opacity-30"
-                        >
-                          −
-                        </button>
-                        <input
-                          id={`cut-end-${cut.id}`}
-                          data-testid={`cut-end-input-${index}`}
-                          type="number"
-                          step="0.1"
-                          min="0.2"
-                          disabled={isRendering}
-                          value={Number(cut.end_sec.toFixed(1))}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            if (Number.isFinite(val)) {
-                              onUpdateCutTiming(currentItem.id, cut.id, { end_sec: val });
+                        <div className="inline-flex items-center gap-1 rounded-sm border border-[#00f0ff]/18 bg-[#05060a] px-2 py-1">
+                          <label
+                            htmlFor={`cut-end-${cut.id}`}
+                            className="font-mono text-[10px] text-[#8EA2BD]"
+                          >
+                            Fin
+                          </label>
+                          <button
+                            type="button"
+                            disabled={isRendering}
+                            aria-label={`Restar 0.5s al fin del corte ${index + 1}`}
+                            onClick={() =>
+                              onUpdateCutTiming(currentItem.id, cut.id, {
+                                end_sec: cut.end_sec - 0.5,
+                              })
                             }
-                          }}
-                          className="w-14 bg-transparent text-center font-mono text-[11px] tabular-nums text-[#EEF5FF] focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={isRendering}
-                          aria-label={`Sumar 0.5s al fin del corte ${index + 1}`}
-                          onClick={() =>
-                            onUpdateCutTiming(currentItem.id, cut.id, {
-                              end_sec: cut.end_sec + 0.5,
-                            })
-                          }
-                          className="px-1 font-mono text-[11px] text-[#8EA2BD] hover:text-[#00f0ff] disabled:opacity-30"
-                        >
-                          +
-                        </button>
+                            className="px-1 font-mono text-[11px] text-[#8EA2BD] hover:text-[#00f0ff] disabled:opacity-30"
+                          >
+                            −
+                          </button>
+                          <input
+                            id={`cut-end-${cut.id}`}
+                            data-testid={`cut-end-input-${index}`}
+                            type="number"
+                            step="0.1"
+                            min="0.2"
+                            disabled={isRendering}
+                            value={Number(cut.end_sec.toFixed(1))}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value);
+                              if (Number.isFinite(val)) {
+                                onUpdateCutTiming(currentItem.id, cut.id, { end_sec: val });
+                              }
+                            }}
+                            className="w-14 bg-transparent text-center font-mono text-[11px] tabular-nums text-[#EEF5FF] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={isRendering}
+                            aria-label={`Sumar 0.5s al fin del corte ${index + 1}`}
+                            onClick={() =>
+                              onUpdateCutTiming(currentItem.id, cut.id, {
+                                end_sec: cut.end_sec + 0.5,
+                              })
+                            }
+                            className="px-1 font-mono text-[11px] text-[#8EA2BD] hover:text-[#00f0ff] disabled:opacity-30"
+                          >
+                            +
+                          </button>
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {/* B-Roll Overlays anchored to this cut */}
                     {(() => {
@@ -2099,10 +2310,26 @@ export function StudioView({
                         >
                           {cutOverlays.map((ov) => {
                             const isOvEnabled = ov.enabled !== false;
-                            const ovClipUrl = currentItem.isMultiClip
-                              ? currentItem.sourceClips?.[ov.clip_index]?.rawUrl
-                              : currentItem.rawUrl;
-                            const ovClipInfo = getClipDisplayLabel(ov.clip_index);
+                            const isPhotoOv =
+                              Number.isInteger(ov.imageIndex) && (ov.imageIndex as number) >= 0;
+                            const ovPhotoAsset = isPhotoOv
+                              ? currentItem.imageFiles?.[ov.imageIndex as number]
+                              : undefined;
+                            const ovPhotoThumbUrl = formatDriveThumbnailUrl(
+                              ovPhotoAsset?.thumbnailLink,
+                              200
+                            );
+                            const ovClipUrl = !isPhotoOv
+                              ? currentItem.isMultiClip
+                                ? currentItem.sourceClips?.[ov.clip_index]?.rawUrl
+                                : currentItem.rawUrl
+                              : undefined;
+                            const ovClipInfo = isPhotoOv
+                              ? {
+                                  short: `Foto F${ov.imageIndex}`,
+                                  name: ovPhotoAsset?.name,
+                                }
+                              : getClipDisplayLabel(ov.clip_index);
 
                             return (
                               <div
@@ -2114,16 +2341,40 @@ export function StudioView({
                                     : 'border-[#52647D]/30 bg-[#05060a]/60 opacity-55'
                                 }`}
                               >
-                                <OverlayThumbnail
-                                  videoUrl={ovClipUrl}
-                                  seekSec={ov.start_sec}
-                                  clipIndex={ov.clip_index}
-                                />
+                                {isPhotoOv ? (
+                                  ovPhotoThumbUrl ? (
+                                    <img
+                                      src={ovPhotoThumbUrl}
+                                      alt={ovPhotoAsset?.name || `Miniatura Foto F${ov.imageIndex}`}
+                                      loading="lazy"
+                                      referrerPolicy="no-referrer"
+                                      data-testid={`studio-overlay-photo-thumb-${ov.id}`}
+                                      className="h-14 w-11 shrink-0 rounded-sm border border-[#a855f7]/45 object-cover bg-[#05060a]"
+                                    />
+                                  ) : (
+                                    <div
+                                      aria-hidden="true"
+                                      data-testid={`studio-overlay-photo-thumb-${ov.id}`}
+                                      className="flex h-14 w-11 shrink-0 flex-col items-center justify-center gap-0.5 rounded-sm border border-[#a855f7]/40 bg-[#a855f7]/12 text-[#d8b4fe]"
+                                    >
+                                      <ImageIcon className="h-3.5 w-3.5" />
+                                      <span className="font-mono text-[9px] font-semibold">
+                                        F{ov.imageIndex}
+                                      </span>
+                                    </div>
+                                  )
+                                ) : (
+                                  <OverlayThumbnail
+                                    videoUrl={ovClipUrl}
+                                    seekSec={ov.start_sec}
+                                    clipIndex={ov.clip_index}
+                                  />
+                                )}
 
                                 <div className="min-w-0 flex-1 space-y-1">
                                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                     <span className="inline-flex items-center rounded-sm border border-[#a855f7]/50 bg-[#a855f7]/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-[#d8b4fe]">
-                                      Voz sobre recurso
+                                      {isPhotoOv ? 'Foto sobre voz' : 'Voz sobre recurso'}
                                     </span>
                                     <span
                                       className="font-mono text-[11px] font-semibold text-[#e9d5ff]"
@@ -2136,7 +2387,9 @@ export function StudioView({
                                         isOvEnabled ? 'text-[#00f0ff]' : 'text-[#6A7E99] line-through'
                                       }`}
                                     >
-                                      {formatSeconds(ov.start_sec)} – {formatSeconds(ov.end_sec)}
+                                      {isPhotoOv
+                                        ? `${Math.max(0.1, ov.end_sec - ov.start_sec).toFixed(1)}s`
+                                        : `${formatSeconds(ov.start_sec)} – ${formatSeconds(ov.end_sec)}`}
                                     </span>
                                     <span className="font-mono text-[10px] text-[#8EA2BD]">
                                       (entra en +{ov.offsetSec.toFixed(1)}s)

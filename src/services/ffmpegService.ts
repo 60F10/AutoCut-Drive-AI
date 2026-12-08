@@ -11,6 +11,7 @@ import {
   filterEditedCuts,
   formatPhaseError,
   getExtension,
+  LOCAL_PHOTO_RENDER_ERROR,
   normalizeTikTokOptions,
   planSequentialMultiClipJobs,
   remapSubtitlesToFinalTimeline,
@@ -352,6 +353,9 @@ export async function renderCutsWithFfmpeg(
   exportQuality: ExportQuality = 'high_1080p',
   renderConfig?: RenderTikTokConfig
 ): Promise<Blob> {
+  if (cuts.some((cut) => Number.isInteger(cut.imageIndex) && (cut.imageIndex as number) >= 0)) {
+    throw new Error(LOCAL_PHOTO_RENDER_ERROR);
+  }
   const ffmpeg = await getLoadedFfmpeg((msg) => onProgress?.({ percent: 5, message: msg }));
   const profile = EXPORT_QUALITY_PROFILES[exportQuality];
   const opts = normalizeTikTokOptions(renderConfig?.tiktokOptions);
@@ -502,6 +506,9 @@ export async function renderMultiClipCutsWithFfmpeg(
   exportQuality: ExportQuality = 'high_1080p',
   renderConfig?: RenderTikTokConfig
 ): Promise<Blob> {
+  if (cuts.some((cut) => Number.isInteger(cut.imageIndex) && (cut.imageIndex as number) >= 0)) {
+    throw new Error(LOCAL_PHOTO_RENDER_ERROR);
+  }
   const ffmpeg = await getLoadedFfmpeg((msg) => onProgress?.({ percent: 4, message: msg }));
   const profile = EXPORT_QUALITY_PROFILES[exportQuality];
   const opts = normalizeTikTokOptions(renderConfig?.tiktokOptions);

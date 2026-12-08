@@ -8,6 +8,8 @@ import type {
 import {
   calculateSelectedDuration,
   formatPhaseError,
+  LOCAL_PHOTO_RENDER_ERROR,
+  planHasPhotoAssets,
   toLocalDateKey,
 } from '../utils/videoPipeline';
 import {
@@ -162,6 +164,19 @@ export function useStudioEditor({
               ...item.analysis,
               cortes: item.analysis.cortes.map((cut) => {
                 if (cut.id !== cutId) return cut;
+                if (Number.isInteger(cut.imageIndex) && (cut.imageIndex as number) >= 0) {
+                  const rawDur =
+                    typeof patch.end_sec === 'number' && Number.isFinite(patch.end_sec)
+                      ? patch.end_sec
+                      : cut.end_sec - cut.start_sec;
+                  const stepped = Math.round(rawDur * 2) / 2;
+                  const clampedDur = Math.max(1.5, Math.min(3.0, Number.isFinite(stepped) ? stepped : 2.0));
+                  return {
+                    ...cut,
+                    start_sec: 0,
+                    end_sec: Number(clampedDur.toFixed(1)),
+                  };
+                }
                 const clipMax = item.isMultiClip
                   ? item.sourceClips?.[cut.clip_index]?.durationSec
                   : item.durationSec;
@@ -214,6 +229,11 @@ export function useStudioEditor({
     async (itemId: string, qualityOverride?: ExportQuality) => {
       const target = itemsRef.current.find((i) => i.id === itemId);
       if (!target || !target.analysis) return;
+
+      if (planHasPhotoAssets(target.analysis)) {
+        onError(LOCAL_PHOTO_RENDER_ERROR);
+        return;
+      }
 
       const isMulti = Boolean(
         target.isMultiClip &&

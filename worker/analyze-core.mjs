@@ -3520,6 +3520,7 @@ export async function orchestrateAnalyzeJob({
   manifest,
   target = 'cloud',
   workDir,
+  imagesWorkDir,
   apiKey,
   missingApiKeyMessage,
   ffmpegBin = 'ffmpeg',
@@ -3631,7 +3632,7 @@ export async function orchestrateAnalyzeJob({
         try {
           const results = await prepareImagesFn({
             imagePaths: validRawEntries,
-            workDir: path.join(workDir, 'images'),
+            workDir: imagesWorkDir || path.join(workDir, 'images'),
             pythonBin,
             env: whisperEnv,
           });

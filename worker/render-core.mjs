@@ -523,6 +523,11 @@ export function buildSubtitlesFromCutWords(cuts, style = null) {
     const cutEnd = Math.max(cutStart + 0.15, Number(cut?.end) || cutStart + 0.15);
     const cutDur = cutEnd - cutStart;
 
+    if (Number.isInteger(cut?.imageIndex) && cut.imageIndex >= 0) {
+      cursor += cutDur;
+      continue;
+    }
+
     const words = Array.isArray(cut?.words) ? cut.words : [];
     const inCutWords = words
       .map((w) => ({
@@ -1013,17 +1018,19 @@ export function buildSegmentFfmpegArgs({
     }
     const clampedDur = Math.min(ovDur, durationSec - offsetSec);
     if (clampedDur < 0.05) continue;
+    const isPhoto = Boolean(ov.isPhoto);
     activeOverlays.push({
       inputPath: ov.inputPath,
-      start: ovStart,
+      start: isPhoto ? 0 : ovStart,
       dur: clampedDur,
       offsetSec,
       encuadreX: Number.isFinite(Number(ov.encuadreX))
         ? Math.max(0, Math.min(1, Number(ov.encuadreX)))
         : 0.5,
-      colorTransfer: ov.colorTransfer || '',
+      colorTransfer: isPhoto ? '' : ov.colorTransfer || '',
       isLandscape: Boolean(ov.isLandscape),
-      hasAudio: ov.hasAudio !== false,
+      isPhoto,
+      hasAudio: isPhoto ? false : ov.hasAudio !== false,
     });
     prevOvEnd = offsetSec + clampedDur;
   }
@@ -1112,7 +1119,20 @@ export function buildSegmentFfmpegArgs({
   const extraInputs = [];
 
   for (const ov of activeOverlays) {
-    extraInputs.push('-ss', ov.start.toFixed(3), '-t', ov.dur.toFixed(3), '-i', ov.inputPath);
+    if (ov.isPhoto) {
+      extraInputs.push(
+        '-loop',
+        '1',
+        '-framerate',
+        String(fps),
+        '-t',
+        ov.dur.toFixed(3),
+        '-i',
+        ov.inputPath
+      );
+    } else {
+      extraInputs.push('-ss', ov.start.toFixed(3), '-t', ov.dur.toFixed(3), '-i', ov.inputPath);
+    }
   }
 
   const pieces = [];
@@ -1291,6 +1311,120 @@ export function buildSegmentFfmpegArgs({
 }
 
 /**
+ * Builds FFmpeg arguments for a single intermediate `.mov` segment rendered from a project photo:
+ * - Input: `-loop 1 -framerate <fps> -t <dur> -i <imagePath>`
+ * - Video:
+ *   - If `framing === 'blur_bg'` and `isLandscape`, uses the same blurred background + centered
+ *     foreground composition as video segments.
+ *   - Otherwise, scales to cover the 9:16 canvas at 112% (`force_original_aspect_ratio=increase`)
+ *     and crops with a smooth linear horizontal pan from `encuadreX` toward the center (0.5)
+ *     using `crop` expressions (never `zoompan`).
+ * - Audio: `anullsrc` stereo 48 kHz `pcm_s16le` trimmed to `dur` when `audioMode !== 'none'`;
+ *   otherwise `-an`.
+ */
+export function buildPhotoSegmentFfmpegArgs({
+  imagePath,
+  outputPath,
+  cut,
+  profile,
+  framing = 'center_crop',
+  audioMode = 'silent',
+  encoderCodec = 'libx264',
+  cpuPreset = 'fast',
+  isLandscape = false,
+  encuadreX = 0.5,
+}) {
+  const startSec = Math.max(0, Number(cut?.start) || 0);
+  const endSec = Math.max(startSec + 0.15, Number(cut?.end) || startSec + 0.15);
+  const rawDurationSec = Math.max(0.15, endSec - startSec);
+  const durationSec = quantizeDurationToFrames(rawDurationSec, profile.fps);
+  const durStr = durationSec.toFixed(3);
+
+  const w = profile.width;
+  const h = profile.height;
+  const fps = profile.fps;
+
+  const filterParts = [];
+  if (framing === 'blur_bg' && isLandscape) {
+    filterParts.push(`[0:v:0]setpts=PTS-STARTPTS,split=2[bgsrc][fgsrc]`);
+    filterParts.push(
+      `[bgsrc]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},boxblur=24:4[bg]`
+    );
+    filterParts.push(`[fgsrc]scale=${w}:${h}:force_original_aspect_ratio=decrease[fg]`);
+    filterParts.push(`[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=${fps},format=yuv420p,setsar=1[v0]`);
+  } else {
+    const scaleW = Math.max(w, Math.round((w * 1.12) / 2) * 2);
+    const scaleH = Math.max(h, Math.round((h * 1.12) / 2) * 2);
+    const rawEncuadre = Number.isFinite(Number(encuadreX)) ? Number(encuadreX) : 0.5;
+    const clampedStart = Math.max(0, Math.min(1, rawEncuadre));
+    const panStart = Math.abs(clampedStart - 0.5) < 0.02 ? 0.46 : clampedStart;
+    const panEnd = Math.abs(clampedStart - 0.5) < 0.02 ? 0.54 : 0.5;
+    const panDelta = panEnd - panStart;
+    const panSign = panDelta >= 0 ? '+' : '-';
+    const panAbs = Math.abs(panDelta).toFixed(4);
+    const cropXExpr = `'max(0,min(iw-ow,(iw-ow)*(${panStart.toFixed(4)}${panSign}${panAbs}*min(1,t/${durStr}))))'`;
+
+    filterParts.push(
+      `[0:v:0]setpts=PTS-STARTPTS,scale=${scaleW}:${scaleH}:force_original_aspect_ratio=increase,crop=${w}:${h}:${cropXExpr}:(ih-oh)/2,fps=${fps},format=yuv420p,setsar=1[v0]`
+    );
+  }
+
+  const extraInputs = [];
+  let finalAudioLabel = null;
+  if (audioMode !== 'none') {
+    extraInputs.push(
+      '-f',
+      'lavfi',
+      '-t',
+      durStr,
+      '-i',
+      'anullsrc=channel_layout=stereo:sample_rate=48000'
+    );
+    filterParts.push(
+      `[1:a:0]atrim=duration=${durStr},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=${durStr}[a0]`
+    );
+    finalAudioLabel = '[a0]';
+  }
+
+  const videoCodecArgs = buildVideoCodecArgs(encoderCodec, profile, cpuPreset);
+
+  return [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-loop',
+    '1',
+    '-framerate',
+    String(fps),
+    '-t',
+    durStr,
+    '-i',
+    imagePath,
+    ...extraInputs,
+    '-filter_complex',
+    filterParts.join(';'),
+    '-map',
+    '[v0]',
+    ...(finalAudioLabel ? ['-map', finalAudioLabel] : ['-an']),
+    ...videoCodecArgs,
+    '-pix_fmt',
+    'yuv420p',
+    '-r',
+    String(fps),
+    ...SDR_COLOR_ARGS,
+    '-video_track_timescale',
+    '90000',
+    ...(finalAudioLabel ? ['-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2'] : []),
+    '-t',
+    durStr,
+    '-movflags',
+    '+faststart',
+    outputPath,
+  ];
+}
+
+/**
  * Builds the final assembly pass FFmpeg args over `joined.mp4`:
  * - Video: burns final-timeline `.ass` subtitles and re-encodes when `subtitleAssPath` is provided;
  *   otherwise `-c:v copy`.
@@ -1398,13 +1532,31 @@ export function resolveFinalSubtitles(manifest, styleOverride = null) {
   }
 
   if (Array.isArray(options.subtitlesData) && options.subtitlesData.length > 0) {
+    const photoWindows = [];
+    let cursor = 0;
+    for (const cut of cuts) {
+      const cutStart = Math.max(0, Number(cut?.start) || 0);
+      const cutEnd = Math.max(cutStart + 0.15, Number(cut?.end) || cutStart + 0.15);
+      const cutDur = cutEnd - cutStart;
+      if (Number.isInteger(cut?.imageIndex) && cut.imageIndex >= 0) {
+        photoWindows.push({ start: cursor, end: cursor + cutDur });
+      }
+      cursor += cutDur;
+    }
+
     return options.subtitlesData
       .map((b) => ({
         start: Number(b?.start),
         end: Number(b?.end),
         text: String(b?.text || '').trim(),
       }))
-      .filter((b) => Boolean(b.text) && Number.isFinite(b.start) && Number.isFinite(b.end) && b.end > b.start);
+      .filter((b) => {
+        if (!b.text || !Number.isFinite(b.start) || !Number.isFinite(b.end) || b.end <= b.start) {
+          return false;
+        }
+        if (photoWindows.length === 0) return true;
+        return !photoWindows.some((win) => b.end > win.start + 0.02 && b.start < win.end - 0.02);
+      });
   }
 
   return [];
@@ -1412,11 +1564,13 @@ export function resolveFinalSubtitles(manifest, styleOverride = null) {
 
 /**
  * Renders a complete single-clip or Multi-Clip `RenderJobManifest` from already-resolved
- * local `sourcePaths` into `workDir`, returning the absolute path to the finished MP4.
+ * local `sourcePaths` (and optional prepared `imagePaths`) into `workDir`, returning the
+ * absolute path to the finished MP4.
  */
 export async function renderJob({
   manifest,
   sourcePaths,
+  imagePaths = [],
   workDir,
   ffmpegBin = 'ffmpeg',
   ffprobeBin,
@@ -1426,12 +1580,16 @@ export async function renderJob({
   onProgress,
   onWarning,
 }) {
-  if (!Array.isArray(sourcePaths) || sourcePaths.length === 0) {
-    throw new Error('No se recibieron rutas locales de vídeo fuente (sourcePaths).');
-  }
   if (!Array.isArray(manifest?.cuts) || manifest.cuts.length === 0) {
     throw new Error('El manifiesto no contiene cortes activos (cuts).');
   }
+  const hasAnyVideoCut = manifest.cuts.some(
+    (c) => !(Number.isInteger(c?.imageIndex) && c.imageIndex >= 0)
+  );
+  if ((!Array.isArray(sourcePaths) || sourcePaths.length === 0) && hasAnyVideoCut) {
+    throw new Error('No se recibieron rutas locales de vídeo fuente (sourcePaths).');
+  }
+  const safeSourcePaths = Array.isArray(sourcePaths) ? sourcePaths : [];
 
   const resolvedFfprobe = ffprobeBin || resolveFfprobeBin(ffmpegBin);
   const canUseZscale =
@@ -1450,10 +1608,65 @@ export async function renderJob({
       ? encoder.cpuPreset(qualityKey)
       : encoder?.cpuPreset || 'fast';
 
+  // Normalize prepared project images (accepts string paths or prepareProjectImages result objects)
+  const imageEntryByIndex = new Map();
+  if (Array.isArray(imagePaths)) {
+    imagePaths.forEach((entry, fallbackIdx) => {
+      if (!entry) return;
+      if (typeof entry === 'string') {
+        imageEntryByIndex.set(fallbackIdx, {
+          path: entry,
+          width: 0,
+          height: 0,
+          isLandscape: null,
+        });
+        return;
+      }
+      if (typeof entry === 'object') {
+        const idx = Number.isInteger(entry.index) ? entry.index : fallbackIdx;
+        const resolvedPath =
+          typeof entry.renderPath === 'string' && entry.renderPath
+            ? entry.renderPath
+            : typeof entry.path === 'string' && entry.path
+            ? entry.path
+            : null;
+        if (!resolvedPath || entry.ok === false) return;
+        const w = Number(entry.width) || 0;
+        const h = Number(entry.height) || 0;
+        let isLandscape = null;
+        if (typeof entry.isLandscape === 'boolean') {
+          isLandscape = entry.isLandscape;
+        } else if (entry.orientation) {
+          isLandscape = entry.orientation === 'horizontal';
+        } else if (w > 0 && h > 0) {
+          isLandscape = w > h;
+        }
+        imageEntryByIndex.set(idx, {
+          path: resolvedPath,
+          width: w,
+          height: h,
+          isLandscape,
+        });
+      }
+    });
+  }
+
+  const getResolvedImageInfo = async (imageIndex) => {
+    const info = imageEntryByIndex.get(imageIndex);
+    if (!info || !info.path) return null;
+    if (info.isLandscape === null) {
+      const dims = await probeVideoDimensions(resolvedFfprobe, info.path);
+      info.width = dims.width;
+      info.height = dims.height;
+      info.isLandscape = Boolean(dims.isLandscape);
+    }
+    return info;
+  };
+
   // Inspect audio streams and HDR color_transfer per source clip
   const audioFlags = [];
   const colorTransfers = [];
-  for (const filePath of sourcePaths) {
+  for (const filePath of safeSourcePaths) {
     audioFlags.push(await fileHasAudioStream(ffmpegBin, filePath));
     colorTransfers.push(await probeVideoColorTransfer(resolvedFfprobe, filePath));
   }
@@ -1466,8 +1679,11 @@ export async function renderJob({
     voiceoverBrollEnabled && Array.isArray(manifest.overlays) ? manifest.overlays : [];
 
   const dimensionInfos = [];
-  if (rawManifestOverlays.length > 0) {
-    for (const filePath of sourcePaths) {
+  const hasVideoOverlays = rawManifestOverlays.some(
+    (ov) => !(Number.isInteger(ov?.imageIndex) && ov.imageIndex >= 0)
+  );
+  if (hasVideoOverlays) {
+    for (const filePath of safeSourcePaths) {
       dimensionInfos.push(await probeVideoDimensions(resolvedFfprobe, filePath));
     }
   }
@@ -1476,10 +1692,41 @@ export async function renderJob({
   for (const ov of rawManifestOverlays) {
     const cutIdx = Math.trunc(Number(ov?.cutIndex));
     if (!Number.isInteger(cutIdx) || cutIdx < 0 || cutIdx >= manifest.cuts.length) continue;
-    const ovClipIdx = Math.max(0, Math.min(sourcePaths.length - 1, Number(ov?.clipIndex) || 0));
+
+    const isPhotoOverlay = Number.isInteger(ov?.imageIndex) && ov.imageIndex >= 0;
+    if (isPhotoOverlay) {
+      const imgInfo = await getResolvedImageInfo(ov.imageIndex);
+      if (!imgInfo) {
+        onWarning?.(
+          `Se omitió el overlay de foto F${ov.imageIndex} en el corte ${cutIdx + 1}: archivo de imagen no disponible.`
+        );
+        continue;
+      }
+      const rawDur = Math.max(0.15, (Number(ov.end) || 0) - (Number(ov.start) || 0));
+      const list = overlaysByCutIndex.get(cutIdx) || [];
+      list.push({
+        inputPath: imgInfo.path,
+        start: 0,
+        end: rawDur,
+        offsetSec: Number(ov.offsetSec) || 0,
+        encuadreX: Number.isFinite(Number(ov.encuadreX)) ? Number(ov.encuadreX) : 0.5,
+        colorTransfer: '',
+        isLandscape: Boolean(imgInfo.isLandscape),
+        isPhoto: true,
+        hasAudio: false,
+      });
+      overlaysByCutIndex.set(cutIdx, list);
+      continue;
+    }
+
+    if (safeSourcePaths.length === 0) continue;
+    const ovClipIdx = Math.max(
+      0,
+      Math.min(safeSourcePaths.length - 1, Number(ov?.clipIndex) || 0)
+    );
     const list = overlaysByCutIndex.get(cutIdx) || [];
     list.push({
-      inputPath: sourcePaths[ovClipIdx],
+      inputPath: safeSourcePaths[ovClipIdx],
       start: Number(ov.start) || 0,
       end: Number(ov.end) || 0,
       offsetSec: Number(ov.offsetSec) || 0,
@@ -1497,10 +1744,7 @@ export async function renderJob({
 
   for (let i = 0; i < totalCuts; i += 1) {
     const cut = manifest.cuts[i];
-    const clipIdx = Math.max(0, Math.min(sourcePaths.length - 1, Number(cut.clipIndex) || 0));
-    const inputPath = sourcePaths[clipIdx];
-    const hasAudio = audioFlags[clipIdx];
-    const audioMode = anyClipHasAudio ? (hasAudio ? 'source' : 'silent') : 'none';
+    const isPhotoCut = Number.isInteger(cut?.imageIndex) && cut.imageIndex >= 0;
     const startSec = Math.max(0, Number(cut.start) || 0);
     const endSec = Math.max(startSec + 0.15, Number(cut.end) || startSec + 0.15);
     const cutDur = quantizeDurationToFrames(Math.max(0.15, endSec - startSec), profile.fps);
@@ -1508,21 +1752,55 @@ export async function renderJob({
 
     // .mov intermediates: PCM audio keeps every segment sample-exact (no AAC priming/padding drift).
     const segPath = path.join(workDir, `seg_${String(i).padStart(3, '0')}.mov`);
-    const args = buildSegmentFfmpegArgs({
-      inputPath,
-      outputPath: segPath,
-      cut,
-      profile,
-      framing,
-      audioMode,
-      encoderCodec,
-      cpuPreset,
-      colorTransfer: colorTransfers[clipIdx],
-      zscaleAvailable: canUseZscale,
-      overlays: overlaysByCutIndex.get(i) || [],
-      brollSmoothPan,
-      brollAmbientAudio,
-    });
+    let args;
+    let progressClipIdx = 0;
+
+    if (isPhotoCut) {
+      const imgInfo = await getResolvedImageInfo(cut.imageIndex);
+      if (!imgInfo) {
+        throw new Error(
+          `Fallo en corte ${i + 1}: falta la imagen preparada para Foto F${cut.imageIndex}`
+        );
+      }
+      const audioMode = anyClipHasAudio ? 'silent' : 'none';
+      const cutEncuadreX = Number.isFinite(Number(cut.encuadreX)) ? Number(cut.encuadreX) : 0.5;
+      args = buildPhotoSegmentFfmpegArgs({
+        imagePath: imgInfo.path,
+        outputPath: segPath,
+        cut,
+        profile,
+        framing,
+        audioMode,
+        encoderCodec,
+        cpuPreset,
+        isLandscape: Boolean(imgInfo.isLandscape),
+        encuadreX: cutEncuadreX,
+      });
+    } else {
+      const clipIdx = Math.max(
+        0,
+        Math.min(safeSourcePaths.length - 1, Number(cut.clipIndex) || 0)
+      );
+      progressClipIdx = clipIdx;
+      const inputPath = safeSourcePaths[clipIdx];
+      const hasAudio = audioFlags[clipIdx];
+      const audioMode = anyClipHasAudio ? (hasAudio ? 'source' : 'silent') : 'none';
+      args = buildSegmentFfmpegArgs({
+        inputPath,
+        outputPath: segPath,
+        cut,
+        profile,
+        framing,
+        audioMode,
+        encoderCodec,
+        cpuPreset,
+        colorTransfer: colorTransfers[clipIdx],
+        zscaleAvailable: canUseZscale,
+        overlays: overlaysByCutIndex.get(i) || [],
+        brollSmoothPan,
+        brollAmbientAudio,
+      });
+    }
 
     const pctStart = 10 + Math.round((i / totalCuts) * 62);
     if (onProgress) {
@@ -1531,7 +1809,7 @@ export async function renderJob({
         stage: 'segment',
         cutIndex: i,
         totalCuts,
-        clipIndex: clipIdx,
+        clipIndex: progressClipIdx,
       });
     }
 
@@ -1549,7 +1827,7 @@ export async function renderJob({
         stage: 'segment_done',
         cutIndex: i,
         totalCuts,
-        clipIndex: clipIdx,
+        clipIndex: progressClipIdx,
       });
     }
   }

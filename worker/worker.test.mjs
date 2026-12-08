@@ -12,6 +12,7 @@ import {
   buildAssFileContent,
   buildFinalAssemblyFfmpegArgs,
   buildHdrToSdrFilterChain,
+  buildPhotoSegmentFfmpegArgs,
   buildSegmentFfmpegArgs,
   buildSubtitlesFromCutWords,
   getCloudCpuPreset,
@@ -3477,6 +3478,316 @@ test('Phase A de fotos: classifyImageOrientation y runPhaseAPhotoInventory (incl
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('buildPhotoSegmentFfmpegArgs: corte de foto con -loop 1, anullsrc, -t exacto, paneo 112% sin zoompan y blur_bg en horizontal', () => {
+  const profile1080 = QUALITY_PROFILES['1080p'];
+  const args = buildPhotoSegmentFfmpegArgs({
+    imagePath: '/tmp/work/foto_0_render.jpg',
+    outputPath: '/tmp/work/seg_001.mov',
+    cut: { clipIndex: 0, imageIndex: 0, start: 0, end: 2.5 },
+    profile: profile1080,
+    framing: 'center_crop',
+    audioMode: 'silent',
+    encoderCodec: 'libx264',
+    cpuPreset: 'fast',
+    isLandscape: true,
+    encuadreX: 0.25,
+  });
+
+  const joined = args.join(' ');
+  const loopIdx = args.indexOf('-loop');
+  assert.ok(loopIdx >= 0 && args[loopIdx + 1] === '1', 'Debe incluir -loop 1');
+  assert.ok(joined.includes('-framerate 30 -t 2.500 -i /tmp/work/foto_0_render.jpg'));
+  assert.ok(joined.includes('anullsrc=channel_layout=stereo:sample_rate=48000'));
+  assert.ok(joined.includes('-c:a pcm_s16le -ar 48000 -ac 2'));
+  assert.equal(args[args.lastIndexOf('-t') + 1], '2.500');
+  assert.equal(joined.includes('zoompan'), false, 'Nunca debe usar zoompan');
+
+  const fc = args[args.indexOf('-filter_complex') + 1];
+  assert.ok(fc.includes('scale=1210:2150:force_original_aspect_ratio=increase'));
+  assert.ok(fc.includes('crop=1080:1920:'));
+  assert.ok(fc.includes('0.2500+0.2500*min(1,t/2.500)'));
+  assert.ok(fc.includes('[1:a:0]atrim=duration=2.500'));
+
+  // Horizontal photo with blur_bg uses the same blurred background as videos
+  const blurArgs = buildPhotoSegmentFfmpegArgs({
+    imagePath: '/tmp/work/foto_0_render.jpg',
+    outputPath: '/tmp/work/seg_001_blur.mov',
+    cut: { clipIndex: 0, imageIndex: 0, start: 0, end: 2.0 },
+    profile: profile1080,
+    framing: 'blur_bg',
+    audioMode: 'none',
+    encoderCodec: 'libx264',
+    cpuPreset: 'fast',
+    isLandscape: true,
+    encuadreX: 0.5,
+  });
+  const blurFc = blurArgs[blurArgs.indexOf('-filter_complex') + 1];
+  assert.ok(blurFc.includes('boxblur=24:4[bg]'));
+  assert.ok(blurFc.includes('force_original_aspect_ratio=decrease[fg]'));
+  assert.ok(blurFc.includes('overlay=(W-w)/2:(H-h)/2'));
+  assert.equal(blurArgs.includes('-an'), true);
+  assert.equal(blurArgs.join(' ').includes('anullsrc'), false);
+  assert.equal(blurArgs.join(' ').includes('zoompan'), false);
+});
+
+test('buildSegmentFfmpegArgs: overlay de foto usa -loop 1 -t sin -ss, respeta brollSmoothPan e ignora brollAmbientAudio', () => {
+  const profile1080 = QUALITY_PROFILES['1080p'];
+
+  const smoothArgs = buildSegmentFfmpegArgs({
+    inputPath: '/tmp/clip0.mp4',
+    outputPath: '/tmp/seg_000.mov',
+    cut: { clipIndex: 0, start: 1.0, end: 7.0 },
+    profile: profile1080,
+    framing: 'center_crop',
+    audioMode: 'source',
+    encoderCodec: 'libx264',
+    cpuPreset: 'fast',
+    overlays: [
+      {
+        inputPath: '/tmp/foto_1_render.jpg',
+        start: 0,
+        end: 2.5,
+        offsetSec: 1.5,
+        encuadreX: 0.65,
+        isLandscape: true,
+        isPhoto: true,
+        hasAudio: true, // must be forced false for photos
+      },
+    ],
+    brollSmoothPan: true,
+    brollAmbientAudio: true,
+  });
+
+  const smoothJoined = smoothArgs.join(' ');
+  assert.ok(smoothJoined.includes('-loop 1 -framerate 30 -t 2.500 -i /tmp/foto_1_render.jpg'));
+  assert.equal(smoothJoined.includes('-ss 0.000 -t 2.500 -i /tmp/foto_1_render.jpg'), false);
+  assert.equal(smoothJoined.includes('amix='), false, 'brollAmbientAudio no aplica a overlays de foto');
+  assert.equal(smoothJoined.includes('volume=-20dB'), false);
+  assert.equal(smoothJoined.includes('zoompan'), false);
+
+  const smoothFc = smoothArgs[smoothArgs.indexOf('-filter_complex') + 1];
+  assert.ok(smoothFc.includes('min(1,t/2.500)'), 'Con brollSmoothPan=true debe aplicar paneo lineal');
+
+  const staticArgs = buildSegmentFfmpegArgs({
+    inputPath: '/tmp/clip0.mp4',
+    outputPath: '/tmp/seg_000_static.mov',
+    cut: { clipIndex: 0, start: 1.0, end: 7.0 },
+    profile: profile1080,
+    framing: 'center_crop',
+    audioMode: 'source',
+    encoderCodec: 'libx264',
+    cpuPreset: 'fast',
+    overlays: [
+      {
+        inputPath: '/tmp/foto_1_render.jpg',
+        start: 0,
+        end: 2.5,
+        offsetSec: 1.5,
+        encuadreX: 0.65,
+        isLandscape: true,
+        isPhoto: true,
+      },
+    ],
+    brollSmoothPan: false,
+    brollAmbientAudio: true,
+  });
+
+  const staticFc = staticArgs[staticArgs.indexOf('-filter_complex') + 1];
+  assert.equal(staticFc.includes('min(1,t/2.500)'), false, 'Con brollSmoothPan=false el recorte debe ser estático');
+  assert.ok(staticFc.includes('(iw-ow)*0.6500'));
+});
+
+test('render-core: plan sin fotos produce argumentos FFmpeg idénticos al snapshot de referencia', () => {
+  const profile1080 = QUALITY_PROFILES['1080p'];
+
+  // Baseline zero-overlay video segment snapshot
+  const baselineArgs = buildSegmentFfmpegArgs({
+    inputPath: '/tmp/clip0.mp4',
+    outputPath: '/tmp/seg_000.mov',
+    cut: { clipIndex: 0, start: 2.0, end: 6.0 },
+    profile: profile1080,
+    framing: 'center_crop',
+    audioMode: 'source',
+    encoderCodec: 'libx264',
+    cpuPreset: 'fast',
+    colorTransfer: '',
+    zscaleAvailable: true,
+    overlays: [],
+    brollSmoothPan: true,
+    brollAmbientAudio: false,
+  });
+
+  assert.deepEqual(baselineArgs, [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-ss',
+    '2.000',
+    '-t',
+    '4.000',
+    '-i',
+    '/tmp/clip0.mp4',
+    '-filter_complex',
+    '[0:v:0]setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p,setsar=1[v0];[0:a:0]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,afade=t=in:d=0.02,afade=t=out:st=3.970:d=0.03,apad=whole_dur=4.000[a0]',
+    '-map',
+    '[v0]',
+    '-map',
+    '[a0]',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'fast',
+    '-crf',
+    '21',
+    '-maxrate',
+    '6500k',
+    '-bufsize',
+    '13000k',
+    '-profile:v',
+    'high',
+    '-level',
+    '4.1',
+    '-pix_fmt',
+    'yuv420p',
+    '-r',
+    '30',
+    ...SDR_COLOR_ARGS,
+    '-video_track_timescale',
+    '90000',
+    '-c:a',
+    'pcm_s16le',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
+    '-t',
+    '4.000',
+    '-movflags',
+    '+faststart',
+    '/tmp/seg_000.mov',
+  ]);
+
+  // Video-only B-roll overlay snapshot
+  const videoOverlayArgs = buildSegmentFfmpegArgs({
+    inputPath: '/tmp/clip0.mp4',
+    outputPath: '/tmp/seg_001.mov',
+    cut: { clipIndex: 0, start: 0.0, end: 6.0 },
+    profile: profile1080,
+    framing: 'center_crop',
+    audioMode: 'source',
+    encoderCodec: 'libx264',
+    cpuPreset: 'fast',
+    overlays: [
+      {
+        inputPath: '/tmp/clip1.mp4',
+        start: 1.0,
+        end: 3.0,
+        offsetSec: 2.0,
+        encuadreX: 0.5,
+        colorTransfer: '',
+        isLandscape: false,
+        hasAudio: true,
+      },
+    ],
+    brollSmoothPan: true,
+    brollAmbientAudio: false,
+  });
+
+  assert.deepEqual(videoOverlayArgs, [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-ss',
+    '0.000',
+    '-t',
+    '6.000',
+    '-i',
+    '/tmp/clip0.mp4',
+    '-ss',
+    '1.000',
+    '-t',
+    '2.000',
+    '-i',
+    '/tmp/clip1.mp4',
+    '-filter_complex',
+    '[0:v:0]setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p,setsar=1[anc_base];[anc_base]split=2[anc_s0][anc_s1];[anc_s0]trim=start=0.000:end=2.000,setpts=PTS-STARTPTS[segv_0];[anc_s1]trim=start=4.000:end=6.000,setpts=PTS-STARTPTS[segv_2];[1:v:0]setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p,setsar=1[segv_1];[segv_0][segv_1][segv_2]concat=n=3:v=1:a=0[v0];[0:a:0]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,afade=t=in:d=0.02,afade=t=out:st=5.970:d=0.03,apad=whole_dur=6.000[a0]',
+    '-map',
+    '[v0]',
+    '-map',
+    '[a0]',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'fast',
+    '-crf',
+    '21',
+    '-maxrate',
+    '6500k',
+    '-bufsize',
+    '13000k',
+    '-profile:v',
+    'high',
+    '-level',
+    '4.1',
+    '-pix_fmt',
+    'yuv420p',
+    '-r',
+    '30',
+    ...SDR_COLOR_ARGS,
+    '-video_track_timescale',
+    '90000',
+    '-c:a',
+    'pcm_s16le',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
+    '-t',
+    '6.000',
+    '-movflags',
+    '+faststart',
+    '/tmp/seg_001.mov',
+  ]);
+});
+
+test('buildSubtitlesFromCutWords: ningún subtítulo durante corte de foto y desplazamiento exacto de cortes posteriores', () => {
+  const blocks = buildSubtitlesFromCutWords([
+    {
+      clipIndex: 0,
+      start: 0,
+      end: 2.0,
+      words: [
+        { start: 0.2, end: 0.6, text: 'Hola.' },
+      ],
+    },
+    {
+      clipIndex: 0,
+      imageIndex: 0,
+      start: 0,
+      end: 2.5,
+      words: [{ start: 0.1, end: 1.0, text: 'No debe salir' }],
+    },
+    {
+      clipIndex: 1,
+      start: 10.0,
+      end: 12.0,
+      words: [
+        { start: 10.5, end: 11.2, text: 'Final.' },
+      ],
+    },
+  ]);
+
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].text, 'Hola.');
+  assert.equal(blocks[0].start, 0.2);
+  assert.equal(blocks[1].text, 'Final.');
+  // 2.0s (video 1) + 2.5s (photo cut) + 0.5s (offset inside video 2) = 5.0s
+  assert.equal(blocks[1].start, 5.0);
+});
+
 
 
 

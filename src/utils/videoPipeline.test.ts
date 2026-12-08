@@ -66,6 +66,7 @@ import {
   normalizeWhisperModel,
   parseGeminiEditPlan,
   parseHumanReadableApiError,
+  planHasPhotoAssets,
   planSequentialMultiClipJobs,
   remapSubtitlesToFinalTimeline,
   sanitizeEtiqueta,
@@ -1896,3 +1897,204 @@ test('cloudEditPlanToGeminiEditPlan preserves imageIndex in cuts and overlays an
   assert.equal('imageIndex' in withoutPhotos.cortes[0], false);
   assert.equal('fotos' in withoutPhotos, false);
 });
+
+test('buildRenderJobManifest preserves enabled photo cuts and photo overlays, omits disabled photo cuts/overlays, and keeps subtitles off photo cuts', () => {
+  const images = [
+    {
+      name: 'plato.HEIC',
+      driveFileId: 'img-0',
+      relativePath: 'Paella/plato.HEIC',
+      mimeType: 'image/heic',
+      thumbnailLink: 'https://lh3.googleusercontent.com/p0=s220',
+    },
+    {
+      name: 'detalle.jpg',
+      driveFileId: 'img-1',
+      relativePath: 'Paella/detalle.jpg',
+      mimeType: 'image/jpeg',
+      thumbnailLink: 'https://lh3.googleusercontent.com/p1=s220',
+    },
+    {
+      name: 'descartada.png',
+      driveFileId: 'img-2',
+      relativePath: 'Paella/descartada.png',
+      mimeType: 'image/png',
+    },
+  ];
+
+  const analysis = {
+    etiqueta: 'COCINA',
+    titulo_interno: 'Paella con fotos',
+    duracion_objetivo_seg: 15,
+    fotos: [
+      {
+        foto_index: 0,
+        descripcion: 'Paella terminada',
+        lugar: 'mesa',
+        calidad: 'ok' as const,
+        encuadreX: 0.32,
+        uso_sugerido: 'plano' as const,
+      },
+      {
+        foto_index: 1,
+        descripcion: 'Socarrat',
+        lugar: 'paellera',
+        calidad: 'ok' as const,
+        encuadreX: 0.72,
+        uso_sugerido: 'overlay' as const,
+      },
+    ],
+    cortes: [
+      {
+        id: 'cut-video-1',
+        clip_index: 0,
+        start_sec: 1.0,
+        end_sec: 7.0,
+        motivo: 'Gancho inicial',
+        enabled: true,
+        words: [{ start: 1.2, end: 1.8, text: 'Mira esto' }],
+      },
+      {
+        id: 'cut-photo-enabled',
+        clip_index: 0,
+        imageIndex: 0,
+        start_sec: 0,
+        end_sec: 2.5,
+        motivo: 'Plano de foto del resultado final',
+        enabled: true,
+        words: [{ start: 0.1, end: 0.5, text: 'No debe copiarse' }],
+      },
+      {
+        id: 'cut-photo-disabled',
+        clip_index: 0,
+        imageIndex: 2,
+        start_sec: 0,
+        end_sec: 2.0,
+        motivo: 'Foto desactivada por el usuario',
+        enabled: false,
+      },
+      {
+        id: 'cut-video-2',
+        clip_index: 1,
+        start_sec: 2.0,
+        end_sec: 5.0,
+        motivo: 'Cierre',
+        enabled: true,
+      },
+    ],
+    overlays: [
+      {
+        id: 'ov-photo-enabled',
+        anchorCutId: 'cut-video-1',
+        clip_index: 0,
+        imageIndex: 1,
+        start_sec: 0,
+        end_sec: 2.5,
+        offsetSec: 1.5,
+        motivo: 'Detalle del socarrat sobre la explicación',
+        encuadreX: 0.72,
+        enabled: true,
+      },
+      {
+        id: 'ov-photo-disabled',
+        anchorCutId: 'cut-video-1',
+        clip_index: 0,
+        imageIndex: 2,
+        start_sec: 0,
+        end_sec: 2.0,
+        offsetSec: 4.0,
+        motivo: 'Overlay desactivado',
+        encuadreX: 0.5,
+        enabled: false,
+      },
+    ],
+    subtitulos: [
+      { id: 's1', clip_index: 0, start_sec: 1.5, end_sec: 2.5, text: 'Primero' },
+      { id: 's2', clip_index: 1, start_sec: 2.5, end_sec: 3.5, text: 'Final' },
+    ],
+  };
+
+  assert.equal(planHasPhotoAssets(analysis), true);
+  assert.equal(
+    planHasPhotoAssets({
+      cortes: [analysis.cortes[0]],
+      overlays: [],
+    }),
+    false
+  );
+
+  const manifest = buildRenderJobManifest({
+    jobId: 'job_photos_1',
+    target: 'cloud',
+    exportQuality: 'high_1080p',
+    tiktokOptions: { ...DEFAULT_TIKTOK_OPTIONS, subtitlesEnabled: true },
+    item: {
+      id: 'proj-paella',
+      originalName: 'Paella',
+      isMultiClip: true,
+      projectName: 'Paella',
+      projectFolderId: 'folder-paella',
+      projectFolderName: 'Paella',
+      imageFiles: images,
+      sourceClips: [
+        {
+          id: 'c0',
+          source: 'drive',
+          driveFileId: 'vid-0',
+          relativePath: 'Paella/clip_01.mp4',
+          originalName: 'clip_01.mp4',
+          mimeType: 'video/mp4',
+          sizeBytes: 2048,
+        },
+        {
+          id: 'c1',
+          source: 'drive',
+          driveFileId: 'vid-1',
+          relativePath: 'Paella/clip_02.mp4',
+          originalName: 'clip_02.mp4',
+          mimeType: 'video/mp4',
+          sizeBytes: 2048,
+        },
+      ],
+      analysis,
+    },
+  });
+
+  // imageFiles copied
+  assert.equal(manifest.imageFiles?.length, 3);
+  assert.equal(manifest.imageFiles?.[0].driveFileId, 'img-0');
+
+  // Disabled photo cut MUST be omitted -> 3 cuts remain (video 1, photo 0, video 2)
+  assert.equal(manifest.cuts.length, 3);
+  assert.equal('imageIndex' in manifest.cuts[0], false);
+  assert.deepEqual(manifest.cuts[1], {
+    clipIndex: 0,
+    imageIndex: 0,
+    encuadreX: 0.32,
+    start: 0,
+    end: 2.5,
+  });
+  assert.equal('words' in manifest.cuts[1], false);
+  assert.equal(manifest.cuts[2].clipIndex, 1);
+
+  // Disabled photo overlay MUST be omitted -> 1 overlay remains
+  assert.equal(manifest.overlays?.length, 1);
+  assert.deepEqual(manifest.overlays?.[0], {
+    id: 'ov-photo-enabled',
+    anchorCutId: 'cut-video-1',
+    cutIndex: 0,
+    clipIndex: 0,
+    imageIndex: 1,
+    start: 0,
+    end: 2.5,
+    offsetSec: 1.5,
+    encuadreX: 0.72,
+  });
+
+  // Subtitles skip the photo cut [6.0, 8.5] and shift cut-video-2 subtitle to 8.5 + 0.5 = 9.0
+  assert.deepEqual(manifest.options.subtitlesData, [
+    { start: 0.5, end: 1.5, text: 'Primero' },
+    { start: 9.0, end: 10.0, text: 'Final' },
+  ]);
+});
+

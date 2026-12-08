@@ -718,6 +718,12 @@ export function remapSubtitlesToFinalTimeline(
     const cutDuration = cutEnd - cutStart;
     if (cutDuration < 0.15) continue;
 
+    // Photo cuts carry no spoken audio and must not display subtitles while still advancing the timeline cursor.
+    if (Number.isInteger(cut.imageIndex) && (cut.imageIndex as number) >= 0) {
+      cursorSec += cutDuration;
+      continue;
+    }
+
     const matching = subtitles
       .filter(
         (sub) =>
@@ -1802,6 +1808,25 @@ export function cloudEditPlanToGeminiEditPlan(
   };
 }
 
+export const LOCAL_PHOTO_RENDER_ERROR = 'Proyecto con fotos: renderiza en el PC o en la nube';
+
+/**
+ * Returns true if any cut or overlay in the edit plan references a project photo via `imageIndex`.
+ */
+export function planHasPhotoAssets(
+  plan?: Pick<GeminiEditPlan, 'cortes' | 'overlays'> | null
+): boolean {
+  if (!plan) return false;
+  const hasCutPhoto =
+    Array.isArray(plan.cortes) &&
+    plan.cortes.some((cut) => Number.isInteger(cut.imageIndex) && (cut.imageIndex as number) >= 0);
+  if (hasCutPhoto) return true;
+  return (
+    Array.isArray(plan.overlays) &&
+    plan.overlays.some((ov) => Number.isInteger(ov.imageIndex) && (ov.imageIndex as number) >= 0)
+  );
+}
+
 /**
  * Builds the canonical `job_<jobId>.json` manifest consumed by `worker/cloud-worker.mjs`
  * (when `target: "cloud"`) or `worker/pc-worker.mjs` (when `target: "pc"` / omitted)
@@ -1901,7 +1926,29 @@ export function buildRenderJobManifest(input: {
     ? rawOutputName
     : `${rawOutputName}.mp4`;
 
+  const photoInventoryByIndex = new Map(
+    (Array.isArray(plan.fotos) ? plan.fotos : []).map((f) => [f.foto_index, f])
+  );
+
   const cuts = activeCuts.map((cut) => {
+    const isPhotoCut = Number.isInteger(cut.imageIndex) && (cut.imageIndex as number) >= 0;
+    if (isPhotoCut) {
+      const imageIndex = cut.imageIndex as number;
+      const duration = Number(Math.max(0.15, cut.end_sec - cut.start_sec).toFixed(3));
+      const photoMeta = photoInventoryByIndex.get(imageIndex);
+      const rawEncuadre = photoMeta ? Number(photoMeta.encuadreX) : NaN;
+      const encuadreX = Number.isFinite(rawEncuadre)
+        ? Number(Math.max(0, Math.min(1, rawEncuadre)).toFixed(3))
+        : undefined;
+      return {
+        clipIndex: 0,
+        imageIndex,
+        ...(encuadreX !== undefined ? { encuadreX } : {}),
+        start: 0,
+        end: duration,
+      };
+    }
+
     const validWords = Array.isArray(cut.words)
       ? cut.words
           .map((w) => ({
@@ -1939,26 +1986,50 @@ export function buildRenderJobManifest(input: {
             const cutIdx = activeCutIndexById.get(ov.anchorCutId)!;
             const anchorCut = activeCuts[cutIdx];
             const anchorDur = Math.max(0.15, anchorCut.end_sec - anchorCut.start_sec);
-            const start = Number(Math.max(0, ov.start_sec).toFixed(3));
-            const end = Number(Math.max(start + 0.15, ov.end_sec).toFixed(3));
-            const offsetSec = Number(Math.max(0, Math.min(anchorDur - 0.15, ov.offsetSec)).toFixed(3));
+            const isPhotoOverlay =
+              Number.isInteger(ov.imageIndex) && (ov.imageIndex as number) >= 0;
+            const start = isPhotoOverlay ? 0 : Number(Math.max(0, ov.start_sec).toFixed(3));
+            const end = isPhotoOverlay
+              ? Number(Math.max(0.15, ov.end_sec - ov.start_sec).toFixed(3))
+              : Number(Math.max(start + 0.15, ov.end_sec).toFixed(3));
+            const offsetSec = Number(
+              Math.max(0, Math.min(anchorDur - 0.15, ov.offsetSec)).toFixed(3)
+            );
+            const photoMeta = isPhotoOverlay
+              ? photoInventoryByIndex.get(ov.imageIndex as number)
+              : undefined;
+            const fallbackEncuadre =
+              photoMeta && Number.isFinite(Number(photoMeta.encuadreX))
+                ? Number(photoMeta.encuadreX)
+                : 0.5;
+            const encuadreX = Number(
+              Math.max(
+                0,
+                Math.min(
+                  1,
+                  Number.isFinite(Number(ov.encuadreX)) ? Number(ov.encuadreX) : fallbackEncuadre
+                )
+              ).toFixed(3)
+            );
             return {
               id: ov.id,
               anchorCutId: ov.anchorCutId,
               cutIndex: cutIdx,
-              clipIndex: Math.max(0, Math.min(sourceFiles.length - 1, ov.clip_index ?? 0)),
+              clipIndex: isPhotoOverlay
+                ? 0
+                : Math.max(0, Math.min(sourceFiles.length - 1, ov.clip_index ?? 0)),
+              ...(isPhotoOverlay ? { imageIndex: ov.imageIndex as number } : {}),
               start,
               end,
               offsetSec,
-              encuadreX: Number(
-                Math.max(
-                  0,
-                  Math.min(1, Number.isFinite(Number(ov.encuadreX)) ? Number(ov.encuadreX) : 0.5)
-                ).toFixed(3)
-              ),
+              encuadreX,
             };
           })
-          .filter((ov) => ov.offsetSec + (ov.end - ov.start) <= (activeCuts[ov.cutIndex].end_sec - activeCuts[ov.cutIndex].start_sec) + 0.05)
+          .filter(
+            (ov) =>
+              ov.offsetSec + (ov.end - ov.start) <=
+              activeCuts[ov.cutIndex].end_sec - activeCuts[ov.cutIndex].start_sec + 0.05
+          )
       : [];
 
   let subtitlesData: RenderJobManifest['options']['subtitlesData'];

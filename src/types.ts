@@ -353,6 +353,8 @@ export interface RenderJobSourceFile {
 
 export interface RenderJobCut {
   clipIndex: number;
+  imageIndex?: number;
+  encuadreX?: number;
   start: number;
   end: number;
   words?: WordTimestamp[];
@@ -369,6 +371,7 @@ export interface RenderJobOverlay {
   anchorCutId?: string;
   cutIndex: number;
   clipIndex: number;
+  imageIndex?: number;
   start: number;
   end: number;
   offsetSec: number;
