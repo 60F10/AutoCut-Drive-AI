@@ -8,6 +8,13 @@ import {
   type User,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  clearDriveSession,
+  getSafeLocalStorage,
+  loadDriveSession,
+  loadLastEmail,
+  saveDriveSession,
+} from '../utils/driveTokenStore';
 
 export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive'] as const;
 
@@ -22,7 +29,7 @@ provider.setCustomParameters({
   prompt: 'select_account',
 });
 
-// Strict in-memory OAuth access token cache (never persisted in localStorage/sessionStorage)
+// Access token de Drive en memoria y copia con caducidad (55 min) en localStorage para sobrevivir al cierre de la PWA. Nunca se guarda el refresh token.
 let cachedAccessToken: string | null = null;
 let isSigningIn = false;
 
@@ -33,13 +40,49 @@ export interface AuthSession {
 
 export function initGoogleAuth(
   onAuthenticated: (user: User, token: string) => void,
+  onNeedsReconnect: (user: User) => void,
   onUnauthenticated: () => void
+): () => void;
+export function initGoogleAuth(
+  onAuthenticated: (user: User, token: string) => void,
+  onUnauthenticated: () => void
+): () => void;
+export function initGoogleAuth(
+  onAuthenticated: (user: User, token: string) => void,
+  onNeedsReconnectOrUnauthenticated: ((user: User) => void) | (() => void),
+  maybeOnUnauthenticated?: () => void
 ): () => void {
+  const onNeedsReconnect = maybeOnUnauthenticated
+    ? (onNeedsReconnectOrUnauthenticated as (user: User) => void)
+    : undefined;
+  const onUnauthenticated =
+    maybeOnUnauthenticated ?? (onNeedsReconnectOrUnauthenticated as () => void);
+
   return onAuthStateChanged(auth, (user) => {
     if (user && cachedAccessToken) {
       onAuthenticated(user, cachedAccessToken);
-    } else if (!isSigningIn) {
+      return;
+    }
+
+    if (user) {
+      if (isSigningIn) {
+        return;
+      }
+      const storedSession = loadDriveSession(getSafeLocalStorage(), user.uid);
+      if (storedSession) {
+        cachedAccessToken = storedSession.accessToken;
+        onAuthenticated(user, cachedAccessToken);
+      } else if (onNeedsReconnect) {
+        onNeedsReconnect(user);
+      } else {
+        onUnauthenticated();
+      }
+      return;
+    }
+
+    if (!isSigningIn) {
       cachedAccessToken = null;
+      clearDriveSession(getSafeLocalStorage());
       onUnauthenticated();
     }
   });
@@ -54,6 +97,47 @@ export async function signInWithGoogleDrive(): Promise<AuthSession> {
       throw new Error('No se obtuvo el token de acceso de Google Drive.');
     }
     cachedAccessToken = credential.accessToken;
+    saveDriveSession(getSafeLocalStorage(), {
+      accessToken: cachedAccessToken,
+      uid: result.user.uid,
+      email: result.user.email,
+    });
+    return {
+      user: result.user,
+      accessToken: cachedAccessToken,
+    };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+/**
+ * Reconnects Google Drive with a single tap using `login_hint` and without `prompt: 'select_account'`.
+ * Must only be invoked directly from a user gesture (onClick) because iOS blocks popups opened without a gesture.
+ */
+export async function reconnectGoogleDrive(): Promise<AuthSession> {
+  const reconnectProvider = new GoogleAuthProvider();
+  for (const scope of DRIVE_SCOPES) {
+    reconnectProvider.addScope(scope);
+  }
+  const loginHint = auth.currentUser?.email ?? loadLastEmail(getSafeLocalStorage()) ?? undefined;
+  if (loginHint) {
+    reconnectProvider.setCustomParameters({ login_hint: loginHint });
+  }
+
+  isSigningIn = true;
+  try {
+    const result = await signInWithPopup(auth, reconnectProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('No se obtuvo el token de acceso de Google Drive.');
+    }
+    cachedAccessToken = credential.accessToken;
+    saveDriveSession(getSafeLocalStorage(), {
+      accessToken: cachedAccessToken,
+      uid: result.user.uid,
+      email: result.user.email,
+    });
     return {
       user: result.user,
       accessToken: cachedAccessToken,
@@ -98,6 +182,11 @@ export async function tryRefreshDriveTokenSilently(): Promise<AuthSession | null
     if (!credential?.accessToken) return null;
 
     cachedAccessToken = credential.accessToken;
+    saveDriveSession(getSafeLocalStorage(), {
+      accessToken: cachedAccessToken,
+      uid: result.user.uid,
+      email: result.user.email,
+    });
     return {
       user: result.user,
       accessToken: cachedAccessToken,
@@ -116,9 +205,11 @@ export function getCachedDriveToken(): string | null {
 
 export function clearCachedDriveToken(): void {
   cachedAccessToken = null;
+  clearDriveSession(getSafeLocalStorage());
 }
 
 export async function signOutGoogleDrive(): Promise<void> {
   cachedAccessToken = null;
+  clearDriveSession(getSafeLocalStorage());
   await auth.signOut();
 }

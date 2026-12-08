@@ -1,26 +1,29 @@
-import { Film, LayoutGrid, ListVideo, Settings } from 'lucide-react';
+import { Clapperboard, History, Settings } from 'lucide-react';
 import type { ActiveView } from '../types';
+import type { ActiveTask } from '../utils/activeTask';
 
 interface MobileBottomNavProps {
   activeView: ActiveView;
   onSelectView: (view: ActiveView) => void;
-  queueCounts: { total: number; pending: number; completed: number; studioReady: number };
+  activeTask: ActiveTask;
 }
 
 export function MobileBottomNav({
   activeView,
   onSelectView,
-  queueCounts,
+  activeTask,
 }: MobileBottomNavProps) {
+  const showActiveDot =
+    activeTask.status === 'running' || activeTask.status === 'waiting';
+
   const tabs: Array<{
     id: ActiveView;
     label: string;
-    icon: typeof ListVideo;
-    count?: number;
+    icon: typeof Clapperboard;
+    showDot?: boolean;
   }> = [
-    { id: 'queue', label: 'Cola', icon: ListVideo, count: queueCounts.pending },
-    { id: 'studio', label: 'Estudio', icon: Film, count: queueCounts.studioReady },
-    { id: 'gallery', label: 'Galería', icon: LayoutGrid, count: queueCounts.completed },
+    { id: 'flow', label: 'Crear', icon: Clapperboard, showDot: showActiveDot },
+    { id: 'history', label: 'Historial', icon: History },
     { id: 'settings', label: 'Ajustes', icon: Settings },
   ];
 
@@ -30,7 +33,7 @@ export function MobileBottomNav({
       data-testid="mobile-bottom-nav"
       className="md:hidden fixed bottom-0 inset-x-0 z-40 border-t border-[#00f0ff]/30 bg-[#05060a]/92 backdrop-blur-xl pb-safe px-safe shadow-[0_-8px_28px_rgba(0,0,0,0.65)]"
     >
-      <div className="grid grid-cols-4 items-center gap-1 px-2 py-1.5">
+      <div className="grid grid-cols-3 items-center gap-1 px-2 py-1.5">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = activeView === tab.id;
@@ -51,10 +54,12 @@ export function MobileBottomNav({
                   className={`h-5 w-5 ${active ? 'text-[#00f0ff]' : 'text-[#8EA2BD]'}`}
                   aria-hidden="true"
                 />
-                {typeof tab.count === 'number' && tab.count > 0 && (
-                  <span className="absolute -top-1.5 -right-2.5 min-w-[16px] rounded-sm bg-[#ff2a85] px-1 text-center font-mono text-[10px] font-bold leading-4 text-white tabular-nums shadow-[0_0_8px_rgba(255,42,133,0.5)]">
-                    {tab.count > 99 ? '99+' : tab.count}
-                  </span>
+                {tab.showDot && (
+                  <span
+                    data-testid="mobile-nav-flow-active-dot"
+                    aria-label="Tarea en curso"
+                    className="absolute -top-0.5 -right-1.5 h-2 w-2 rounded-full bg-[#00f0ff] shadow-[0_0_8px_rgba(0,240,255,0.85)]"
+                  />
                 )}
               </span>
               <span

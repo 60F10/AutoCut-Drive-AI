@@ -53,8 +53,10 @@ interface SettingsViewProps {
   onSaveSettings: (next: AppSettings) => void;
   onResetSettings: () => void;
   user: User | null;
+  isDriveConnected: boolean;
   isLoggingIn: boolean;
   onGoogleLogin: () => void;
+  onReconnectDrive: () => void;
   onGoogleLogout: () => void;
   geminiConfigured: boolean;
   cloudRenderConfigured: boolean;
@@ -97,8 +99,10 @@ export function SettingsView({
   onSaveSettings,
   onResetSettings,
   user,
+  isDriveConnected,
   isLoggingIn,
   onGoogleLogin,
+  onReconnectDrive,
   onGoogleLogout,
   geminiConfigured,
   cloudRenderConfigured,
@@ -844,7 +848,7 @@ export function SettingsView({
                 <span className="font-mono text-[#00f0ff]">
                   {geminiConfigured ? 'Gemini disponible' : 'pendiente en Secrets'}
                 </span>
-                ). Tu token de Google Drive se guarda solo en memoria mientras la pestaña está abierta.
+                ). El token de acceso de Google Drive caduca automáticamente tras ~55 minutos y nunca se guarda el refresh token.
               </p>
             </div>
           </div>
@@ -852,22 +856,63 @@ export function SettingsView({
           <div className="space-y-3 pt-3 border-t border-[#00f0ff]/20">
             <div className="text-xs">
               <p className="font-medium text-[#EEF5FF]">Cuenta de Google Drive</p>
-              <p className="mt-0.5 font-mono text-[#94A8C4]">
-                {user ? `Conectada como ${user.email}` : 'No conectada todavía'}
+              <p
+                data-testid="settings-drive-account-status"
+                className={`mt-0.5 font-mono ${
+                  user && !isDriveConnected ? 'text-[#fef08a]' : 'text-[#94A8C4]'
+                }`}
+              >
+                {user
+                  ? isDriveConnected
+                    ? `Conectada como ${user.email}`
+                    : `Conectado como ${user.email ?? 'tu cuenta'} · sesión caducada`
+                  : 'No conectada todavía'}
               </p>
             </div>
 
             {user ? (
-              <button
-                type="button"
-                onClick={onGoogleLogout}
-                className="h-10 w-full rounded-md border border-[#ff2a85]/40 bg-[#ff2a85]/10 px-3 text-xs font-medium text-[#EEF5FF] hover:bg-[#ff2a85]/20 transition-colors"
-              >
-                Desconectar Google Drive
-              </button>
+              isDriveConnected ? (
+                <button
+                  type="button"
+                  onClick={onGoogleLogout}
+                  className="h-10 w-full rounded-md border border-[#ff2a85]/40 bg-[#ff2a85]/10 px-3 text-xs font-medium text-[#EEF5FF] hover:bg-[#ff2a85]/20 transition-colors"
+                >
+                  Desconectar Google Drive
+                </button>
+              ) : (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    data-testid="settings-reconnect-drive-btn"
+                    onClick={onReconnectDrive}
+                    disabled={isLoggingIn}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-md border border-[#fcee0a]/75 bg-[#fcee0a] px-4 text-xs font-semibold text-[#05060a] hover:bg-[#fde047] disabled:opacity-60 transition-colors"
+                  >
+                    <RefreshCw
+                      className={`h-4 w-4 ${isLoggingIn ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    {isLoggingIn ? 'Reconectando...' : 'Reconectar'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onGoogleLogout}
+                    className="h-10 w-full rounded-md border border-[#ff2a85]/40 bg-[#ff2a85]/10 px-3 text-xs font-medium text-[#EEF5FF] hover:bg-[#ff2a85]/20 transition-colors"
+                  >
+                    Desconectar Google Drive
+                  </button>
+                </div>
+              )
             ) : (
               <GoogleSignInButton onClick={onGoogleLogin} loading={isLoggingIn} />
             )}
+
+            <p
+              data-testid="settings-drive-session-hint"
+              className="text-[11px] text-[#8EA2BD] leading-relaxed"
+            >
+              La sesión de Drive dura unos 60 minutos. Después basta con un toque en Reconectar.
+            </p>
           </div>
         </section>
 

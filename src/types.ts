@@ -8,7 +8,7 @@ export interface AppErrorBanner {
 
 export type WatchIntervalSec = 30 | 60 | 300;
 
-export type ActiveView = 'queue' | 'gallery' | 'studio' | 'settings';
+export type ActiveView = 'flow' | 'history' | 'settings';
 
 export type EditStylePreset = 'funny_jumpcut' | 'agile_vlog' | 'express_summary';
 

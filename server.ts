@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'node:http';
 import path from 'node:path';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
@@ -185,6 +186,7 @@ interface IncomingFramePayload {
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
 
   // Lightweight JSON body parser (raw videos are NEVER sent to the server)
   app.use(express.json({ limit: '15mb' }));
@@ -524,13 +526,20 @@ Propón entre 2 y 7 cortes concretos (con "start_sec" y "end_sec" estrictamente 
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: false,
+        ws: {
+          server: httpServer,
+        },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`AutoCut Drive AI server listening on http://localhost:${PORT}`);
   });
 }

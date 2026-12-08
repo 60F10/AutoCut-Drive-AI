@@ -137,6 +137,7 @@ interface StudioViewProps {
   onBackToQueue: () => void;
   onGoToGallery: () => void;
   onGoToSettings: () => void;
+  embedded?: boolean;
 }
 
 const CUT_FUNCTION_META: Record<
@@ -304,6 +305,7 @@ export function StudioView({
   onBackToQueue,
   onGoToGallery,
   onGoToSettings,
+  embedded = false,
 }: StudioViewProps) {
   const [selectedSubtitleStyleId, setSelectedSubtitleStyleId] = useState<string>(
     defaultSubtitleStyleId
@@ -443,13 +445,15 @@ export function StudioView({
         <p className="mx-auto mt-2 max-w-md text-sm text-[#94A8C4]">
           Procesa un vídeo desde tu carpeta de Google Drive o carga una sesión de ejemplo en la cola para revisar, ajustar y renderizar los cortes aquí.
         </p>
-        <button
-          type="button"
-          onClick={onBackToQueue}
-          className="cyber-btn-primary mt-6 inline-flex h-11 items-center gap-2 px-5 text-sm whitespace-nowrap"
-        >
-          Volver a la cola
-        </button>
+        {!embedded && (
+          <button
+            type="button"
+            onClick={onBackToQueue}
+            className="cyber-btn-primary mt-6 inline-flex h-11 items-center gap-2 px-5 text-sm whitespace-nowrap"
+          >
+            Volver a la cola
+          </button>
+        )}
       </div>
     );
   }
@@ -516,6 +520,43 @@ export function StudioView({
       ? 'Render en curso en la nube'
       : 'Render en curso en el PC';
   const activeDispatchError = activeJobFileId ? failedDispatchJobFileIds[activeJobFileId] : undefined;
+  const canShowFallbackToCloud = Boolean(
+    activePcJobId &&
+      activePcStatus &&
+      activePcTarget === 'pc' &&
+      activeJobFileId &&
+      cloudRenderConfigured &&
+      canFallbackPcJobToCloud({
+        target: 'pc',
+        status: activePcStatus,
+        createdAt: currentItem.pcJobCreatedAt,
+        pcOnline: isPcOnline,
+        cloudRenderConfigured,
+      })
+  );
+  const canShowWorkflowRunLink = Boolean(
+    activePcJobId &&
+      activePcStatus === 'error' &&
+      typeof currentItem.cloudWorkflowRunUrl === 'string' &&
+      /^https:\/\//i.test(currentItem.cloudWorkflowRunUrl.trim())
+  );
+  const canShowRetryFailedJob = Boolean(
+    activePcJobId &&
+      activePcStatus === 'error' &&
+      activePcTarget === 'cloud' &&
+      activeJobFileId
+  );
+  const canShowRetryDispatch = Boolean(
+    activePcJobId &&
+      activeDispatchError &&
+      activeJobFileId &&
+      activePcStatus === 'pending'
+  );
+  const hasEmbeddedJobActions =
+    canShowFallbackToCloud ||
+    canShowWorkflowRunLink ||
+    canShowRetryFailedJob ||
+    canShowRetryDispatch;
   const isSendingCloud = isSendingToPc && sendingTarget === 'cloud';
   const isSendingPc = isSendingToPc && sendingTarget === 'pc';
   const hasWordLevelSubtitles = Boolean(plan.cortes.some((c) => c.words && c.words.length > 0));
@@ -610,7 +651,7 @@ export function StudioView({
   return (
     <div className="space-y-5">
       {/* Item Switcher when multiple analyzed videos exist */}
-      {analyzedItems.length > 1 && (
+      {!embedded && analyzedItems.length > 1 && (
         <div className="flex items-center gap-2 overflow-x-auto pb-1">
           {analyzedItems.map((item) => {
             const active = item.id === currentItem.id;
@@ -829,7 +870,7 @@ export function StudioView({
           </div>
 
           {/* FFmpeg Energy Render Progress Bar */}
-          {isRendering && renderProgress && (
+          {!embedded && isRendering && renderProgress && (
             <div className="mb-4 rounded-md border border-[#00f0ff]/30 bg-[#05060a] p-3 space-y-2">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="flex items-center gap-2 text-[#EEF5FF] truncate">
@@ -1120,7 +1161,7 @@ export function StudioView({
                 </button>
               )}
 
-              {cloudUploadProgress && (
+              {!embedded && cloudUploadProgress && (
                 <div
                   data-testid="studio-cloud-upload-progress"
                   className="rounded-sm border border-[#00f0ff]/35 bg-[#05060a] p-2.5 space-y-1.5"
@@ -1142,7 +1183,7 @@ export function StudioView({
                 </div>
               )}
 
-              {activePcJobId && activePcStatus && (
+              {!embedded && activePcJobId && activePcStatus && (
                 <div
                   role="status"
                   data-testid="studio-pc-sent-banner"
@@ -1453,6 +1494,77 @@ export function StudioView({
                 </div>
               )}
             </div>
+
+            {embedded && hasEmbeddedJobActions && (
+              <div
+                data-testid="studio-embedded-job-actions"
+                className="flex flex-wrap items-center gap-2"
+              >
+                {canShowFallbackToCloud && activeJobFileId && (
+                  <button
+                    type="button"
+                    data-testid="studio-fallback-cloud-btn"
+                    disabled={fallingBackJobFileId === activeJobFileId}
+                    onClick={() => onFallbackPcJobToCloud(activeJobFileId, 'render')}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#ff2a85]/60 bg-[#ff2a85]/18 px-3 font-mono text-[11px] font-semibold text-[#ffd1e3] hover:bg-[#ff2a85]/28 disabled:opacity-45"
+                  >
+                    {fallingBackJobFileId === activeJobFileId ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Cloud className="h-3.5 w-3.5" />
+                    )}
+                    Enviar a la nube
+                  </button>
+                )}
+
+                {canShowWorkflowRunLink && currentItem.cloudWorkflowRunUrl && (
+                  <a
+                    href={currentItem.cloudWorkflowRunUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="studio-view-run-link"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#00f0ff]/45 bg-[#00f0ff]/12 px-3 font-mono text-[11px] font-semibold text-[#00f0ff] hover:bg-[#00f0ff]/22"
+                  >
+                    Ver ejecución
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+
+                {canShowRetryFailedJob && activeJobFileId && (
+                  <button
+                    type="button"
+                    data-testid="studio-retry-failed-job-btn"
+                    disabled={retryingDispatchJobFileId === activeJobFileId}
+                    onClick={() => onRetryCloudDispatch(activeJobFileId)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#ff2a85]/60 bg-[#ff2a85]/18 px-3 font-mono text-[11px] font-semibold text-[#ffd1e3] hover:bg-[#ff2a85]/28 disabled:opacity-45"
+                  >
+                    {retryingDispatchJobFileId === activeJobFileId ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RotateCw className="h-3.5 w-3.5" />
+                    )}
+                    Reintentar
+                  </button>
+                )}
+
+                {canShowRetryDispatch && activeJobFileId && (
+                  <button
+                    type="button"
+                    data-testid="studio-retry-dispatch-btn"
+                    disabled={retryingDispatchJobFileId === activeJobFileId}
+                    onClick={() => onRetryCloudDispatch(activeJobFileId)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#ff2a85]/60 bg-[#ff2a85]/18 px-3 font-mono text-[11px] font-semibold text-[#ffd1e3] hover:bg-[#ff2a85]/28 disabled:opacity-45"
+                  >
+                    {retryingDispatchJobFileId === activeJobFileId ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RotateCw className="h-3.5 w-3.5" />
+                    )}
+                    Reintentar envío
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2.5">
               <button

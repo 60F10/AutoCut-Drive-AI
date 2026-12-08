@@ -32,26 +32,31 @@ import { useVideoQueue } from './hooks/useVideoQueue';
 import { useStudioEditor } from './hooks/useStudioEditor';
 import { usePcRenderJobs } from './hooks/usePcRenderJobs';
 import { useSubtitleStyles } from './hooks/useSubtitleStyles';
+import { useActiveProject } from './hooks/useActiveProject';
+import { FLOW_STEPS, stepIndex, type FlowStep } from './utils/activeTask';
 import { Sidebar } from './components/Sidebar';
 import { MobileBottomNav } from './components/MobileBottomNav';
+import { FlowView } from './components/FlowView';
 import { QueueView } from './components/QueueView';
 import { GalleryView } from './components/GalleryView';
-import { StudioView } from './components/StudioView';
 import { SettingsView } from './components/SettingsView';
 import { DriveConfirmModal } from './components/DriveConfirmModal';
 import { MultiClipComposerModal } from './components/MultiClipComposerModal';
 import { DiagnosticCopyModal } from './components/DiagnosticCopyModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 
-const VIEW_TITLES: Record<ActiveView, string> = {
-  queue: 'Cola de vídeos',
-  gallery: 'Galería de resultados',
-  studio: 'Estudio de cortes',
-  settings: 'Ajustes',
+const VIEW_TITLES: Record<ActiveView, (step: FlowStep) => string> = {
+  flow: (step) => {
+    const idx = stepIndex(step);
+    const meta = FLOW_STEPS[idx] ?? FLOW_STEPS[0];
+    return `Paso ${idx + 1} de ${FLOW_STEPS.length} · ${meta.label}`;
+  },
+  history: () => 'Historial',
+  settings: () => 'Ajustes',
 };
 
 export default function App() {
-  const [activeView, setActiveView] = useState<ActiveView>('queue');
+  const [activeView, setActiveView] = useState<ActiveView>('flow');
   const [bannerError, setBannerError] = useState<AppErrorBanner | null>(null);
   const [bannerCopied, setBannerCopied] = useState(false);
   const [manualCopyReport, setManualCopyReport] = useState<string | null>(null);
@@ -101,10 +106,12 @@ export default function App() {
     });
   }, []);
 
-  // Ref bridge lets useVideoQueue focus a newly completed item in Studio without circular hook deps
+  // Ref bridges let useVideoQueue and usePcRenderJobs focus an item in Flow without circular hook deps
   const selectStudioRef = useRef<(itemId: string) => void>(() => {});
+  const setActiveItemRef = useRef<(itemId: string | null) => void>(() => {});
   const handleSelectStudioFromQueue = useCallback((itemId: string) => {
     selectStudioRef.current(itemId);
+    setActiveItemRef.current(itemId);
   }, []);
 
   const {
@@ -125,11 +132,13 @@ export default function App() {
   const {
     user,
     accessToken,
+    needsReconnect,
     isLoggingIn,
     geminiConfigured,
     cloudRenderConfigured,
     isDriveConnected,
     handleGoogleLogin,
+    handleReconnect,
     handleGoogleLogout,
     refreshDriveTokenSilently,
     clearAuthSession,
@@ -174,7 +183,8 @@ export default function App() {
   const openItemInStudio = useCallback(
     (itemId: string) => {
       setSelectedStudioId(itemId);
-      setActiveView('studio');
+      setActiveItemRef.current(itemId);
+      setActiveView('flow');
     },
     [setSelectedStudioId]
   );
@@ -234,13 +244,49 @@ export default function App() {
     onCloseMultiClipModal: closeMultiClipModal,
     onClearCombineSelection: clearCombineSelection,
     refreshDriveTokenSilently,
-    onReconnectDrive: handleGoogleLogin,
+    onReconnectDrive: handleReconnect,
     clearAuthSession,
     onError: reportError,
   });
 
+  const handleReconnectDrive = useCallback(async () => {
+    const token = await handleReconnect();
+    if (token) {
+      void pcRender.syncPcJobs(true, token);
+    }
+  }, [handleReconnect, pcRender]);
+
   knownOutputFilesRef.current =
     pcRender.lastPcSyncTime !== null ? pcRender.pcOutputs : null;
+
+  const activeProject = useActiveProject({
+    items: queue.items,
+    analyzeJobs: pcRender.analyzeJobs,
+    pcJobs: pcRender.pcJobs,
+    sendingAnalyzeId: pcRender.sendingAnalyzeId,
+    sendingToPcId: pcRender.sendingToPcId,
+    cloudUploadProgress: pcRender.cloudUploadProgress,
+    studioRenderProgress: studio.studioRenderProgress,
+    isStudioRendering: studio.isStudioRendering,
+    studioSelectedId: studio.selectedStudioId,
+  });
+
+  setActiveItemRef.current = activeProject.setActiveItemId;
+
+  const handleCloudAnalyzeItem = useCallback(
+    (itemId: string) => {
+      const resolved = resolveAnalyzeDurationChoice(
+        queueAnalyzeDurationChoice,
+        stylePreset
+      );
+      void pcRender.sendItemToCloudAnalyze(itemId, {
+        durationMode: resolved.durationMode,
+        coverageMode: queueAnalyzeCoverageMode,
+        targetDurationSec: resolved.targetDurationSec,
+      });
+    },
+    [queueAnalyzeDurationChoice, stylePreset, queueAnalyzeCoverageMode, pcRender]
+  );
 
   const handleCopyDiagnosticReport = useCallback(async (): Promise<boolean> => {
     const items = queue.itemsRef.current;
@@ -306,10 +352,10 @@ export default function App() {
       <Sidebar
         activeView={activeView}
         onSelectView={setActiveView}
+        activeTask={activeProject.activeTask}
         settings={settings}
         onToggleAutoWatch={queue.handleToggleAutoWatch}
         nextScanCountdownSec={queue.nextScanCountdownSec}
-        queueCounts={queue.queueCounts}
         user={user}
         isLoggingIn={isLoggingIn}
         onGoogleLogin={() => void handleGoogleLogin()}
@@ -317,8 +363,12 @@ export default function App() {
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean non-interactive mobile header with generous iOS standalone safe-area clearance; desktop CTA stays right-aligned */}
-        <header className="sticky top-0 z-30 border-b border-[#00f0ff]/25 bg-[#05060a]/92 backdrop-blur-xl pt-safe-header px-safe">
+        {/* Clean non-interactive mobile header with generous iOS standalone safe-area clearance; sticky on desktop (and non-flow mobile views) so FlowStepper owns top sticky slot on mobile */}
+        <header
+          className={`${
+            activeView === 'flow' ? 'md:sticky md:top-0' : 'sticky top-0'
+          } z-30 border-b border-[#00f0ff]/25 bg-[#05060a]/92 backdrop-blur-xl pt-safe-header px-safe`}
+        >
           <div className="flex min-h-[3.5rem] sm:min-h-[4rem] items-center justify-between gap-3 px-4 sm:px-8 py-2">
             <div className="flex items-center gap-2.5 text-sm min-w-0">
               <span className="font-mono text-[11px] font-semibold tracking-wider text-[#00f0ff] uppercase whitespace-nowrap">
@@ -328,23 +378,57 @@ export default function App() {
                 /
               </span>
               <h1 className="font-display text-base font-semibold text-[#EEF5FF] truncate">
-                {VIEW_TITLES[activeView]}
+                {VIEW_TITLES[activeView](activeProject.viewedStep)}
               </h1>
             </div>
 
-            <div className="hidden md:flex items-center gap-2.5 shrink-0">
+            {activeView !== 'flow' && (
+              <div className="hidden md:flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={queue.handleScanFolder}
+                  disabled={queue.isScanning}
+                  className="inline-flex h-9 items-center gap-2 cyber-btn-primary px-4 text-xs disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${queue.isScanning ? 'animate-spin' : ''}`} />
+                  {queue.isScanning ? 'Escaneando...' : 'Escanear carpeta'}
+                </button>
+              </div>
+            )}
+          </div>
+        </header>
+
+        {needsReconnect && (
+          <div
+            role="status"
+            data-testid="drive-reconnect-banner"
+            className="sticky top-0 md:top-[4rem] z-20 border-b border-[#fcee0a]/45 bg-[#12100a]/95 backdrop-blur-md px-safe"
+          >
+            <div className="mx-auto flex max-w-[1280px] flex-wrap sm:flex-nowrap items-center justify-between gap-3 px-4 sm:px-8 py-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[#fcee0a]" aria-hidden="true" />
+                <p className="text-xs sm:text-sm font-medium text-[#fef08a] truncate">
+                  {user?.email
+                    ? `Sesión de Google caducada · ${user.email}`
+                    : 'Sesión de Google caducada'}
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={queue.handleScanFolder}
-                disabled={queue.isScanning}
-                className="inline-flex h-9 items-center gap-2 cyber-btn-primary px-4 text-xs disabled:opacity-50 whitespace-nowrap shrink-0"
+                data-testid="drive-reconnect-banner-btn"
+                onClick={() => void handleReconnectDrive()}
+                disabled={isLoggingIn}
+                className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-md border border-[#fcee0a]/75 bg-[#fcee0a] px-5 text-xs sm:text-sm font-semibold text-[#05060a] hover:bg-[#fde047] active:scale-[0.99] disabled:opacity-60 transition-all whitespace-nowrap shrink-0"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${queue.isScanning ? 'animate-spin' : ''}`} />
-                {queue.isScanning ? 'Escaneando...' : 'Escanear carpeta'}
+                <RefreshCw
+                  className={`h-4 w-4 ${isLoggingIn ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {isLoggingIn ? 'Reconectando...' : 'Reconectar'}
               </button>
             </div>
           </div>
-        </header>
+        )}
 
         {/* Main Content */}
         <main className="flex-1 px-4 py-5 sm:px-8 sm:py-7 pb-mobile-nav md:pb-8 max-w-[1280px] w-full mx-auto space-y-5">
@@ -464,16 +548,40 @@ export default function App() {
             </div>
           )}
 
-          {activeView === 'queue' && (
-            <QueueView
+          {activeView === 'flow' && (
+            <FlowView
+              activeProject={activeProject}
               items={queue.items}
-              analyticsRecords={queue.analyticsRecords}
+              analyzeJobs={pcRender.analyzeJobs}
+              pcJobs={pcRender.pcJobs}
+              pcOutputs={pcRender.pcOutputs}
+              pcOutputPreviewUrls={pcRender.pcOutputPreviewUrls}
+              downloadingOutputId={pcRender.downloadingOutputId}
+              sendingAnalyzeId={pcRender.sendingAnalyzeId}
+              sendingToPcId={pcRender.sendingToPcId}
+              sendingTarget={pcRender.sendingTarget}
+              cloudUploadProgress={pcRender.cloudUploadProgress}
+              lastSentPcJob={pcRender.lastSentPcJob}
+              failedDispatchJobFileIds={pcRender.failedDispatchJobFileIds}
+              retryingDispatchJobFileId={pcRender.retryingDispatchJobFileId}
+              fallingBackJobFileId={pcRender.fallingBackJobFileId}
+              studioRenderProgress={studio.studioRenderProgress}
+              isStudioRendering={studio.isStudioRendering}
+              studioSelectedId={studio.selectedStudioId}
+              onSelectStudioItem={studio.setSelectedStudioId}
+              isScanning={queue.isScanning}
+              isProcessingAny={queue.isProcessingAny}
+              isDriveConnected={isDriveConnected}
+              folderId={settings.folderId}
+              cloudRenderConfigured={cloudRenderConfigured}
+              isPcOnline={pcRender.isPcOnline}
+              resolvedTarget={pcRender.resolvedTarget}
               selectedIds={queue.selectedForCombine}
               onToggleSelectItem={queue.handleToggleSelectForCombine}
               onClearSelection={() => queue.setSelectedForCombine([])}
               onOpenMultiClipComposer={() => queue.setMultiClipModalOpen(true)}
-              onRemoveItem={queue.handleRemoveQueueItem}
-              onClearPending={queue.handleClearPending}
+              onScanFolder={queue.handleScanFolder}
+              onAddLocalFiles={queue.handleAddLocalFiles}
               stylePreset={stylePreset}
               onChangeStylePreset={handleChangeStylePreset}
               customInstruction={customInstruction}
@@ -486,97 +594,9 @@ export default function App() {
               onChangeTikTokOptions={handleChangeTikTokOptions}
               exportQuality={settings.exportQuality}
               onChangeExportQuality={handleChangeExportQuality}
-              alreadyEditedCount={queue.alreadyEditedCount}
-              lastScanTime={queue.lastScanTime}
-              isScanning={queue.isScanning}
-              isProcessingAny={queue.isProcessingAny}
-              isDriveConnected={isDriveConnected}
-              folderId={settings.folderId}
-              onScanFolder={queue.handleScanFolder}
-              onProcessItem={queue.processSingleItem}
-              onCloudAnalyzeItem={(itemId) => {
-                const resolved = resolveAnalyzeDurationChoice(
-                  queueAnalyzeDurationChoice,
-                  stylePreset
-                );
-                void pcRender.sendItemToCloudAnalyze(itemId, {
-                  durationMode: resolved.durationMode,
-                  coverageMode: queueAnalyzeCoverageMode,
-                  targetDurationSec: resolved.targetDurationSec,
-                });
-              }}
-              onProcessAllPending={queue.handleProcessAllPending}
-              onOpenStudio={openItemInStudio}
-              onAddLocalFiles={queue.handleAddLocalFiles}
-              onLoadDemo={queue.handleLoadDemo}
-              onGoToSettings={() => setActiveView('settings')}
-              pcJobs={pcRender.pcJobs}
-              pcOutputs={pcRender.pcOutputs}
-              cloudRenderConfigured={cloudRenderConfigured}
-              isPcOnline={pcRender.isPcOnline}
-              resolvedTarget={pcRender.resolvedTarget}
-              sendingAnalyzeId={pcRender.sendingAnalyzeId}
-              cloudUploadProgress={pcRender.cloudUploadProgress}
-              isSyncingPcJobs={pcRender.isSyncingPcJobs}
-              lastPcSyncTime={pcRender.lastPcSyncTime}
-              downloadingOutputId={pcRender.downloadingOutputId}
-              pcOutputPreviewUrls={pcRender.pcOutputPreviewUrls}
-              failedDispatchJobFileIds={pcRender.failedDispatchJobFileIds}
-              retryingDispatchJobFileId={pcRender.retryingDispatchJobFileId}
-              fallingBackJobFileId={pcRender.fallingBackJobFileId}
-              onSyncPcJobs={() => void pcRender.syncPcJobs(false)}
-              onDownloadPcOutput={(file, triggerSave) =>
-                void pcRender.downloadPcOutputVideo(file, triggerSave)
-              }
-              onRetryCloudDispatch={(jobFileId) => void pcRender.retryCloudDispatch(jobFileId)}
-              onFallbackPcJobToCloud={(jobFileId, kind) =>
-                void pcRender.fallbackPcJobToCloud(jobFileId, kind)
-              }
-              isDriveAuthExpired={pcRender.isAuthExpiredPaused}
-              isReconnectingDrive={isLoggingIn}
-              onReconnectDrive={() => void pcRender.reconnectDriveAndResumeSync()}
-            />
-          )}
-
-          {activeView === 'gallery' && (
-            <GalleryView
-              items={queue.items}
-              isDriveConnected={isDriveConnected}
-              folderId={settings.folderId}
-              restoringDriveId={queue.restoringDriveId}
-              onOpenStudio={openItemInStudio}
-              onRequestDriveUpload={queue.handleRequestDriveUpload}
-              onDownloadFromDrive={queue.handleDownloadFromDrive}
-              onLoadDemo={queue.handleLoadDemo}
-              onGoToQueue={() => setActiveView('queue')}
-              onGoToSettings={() => setActiveView('settings')}
-              pcJobs={pcRender.pcJobs}
-              pcOutputs={pcRender.pcOutputs}
-              cloudRenderConfigured={cloudRenderConfigured}
-              isPcOnline={pcRender.isPcOnline}
-              isSyncingPcJobs={pcRender.isSyncingPcJobs}
-              lastPcSyncTime={pcRender.lastPcSyncTime}
-              downloadingOutputId={pcRender.downloadingOutputId}
-              pcOutputPreviewUrls={pcRender.pcOutputPreviewUrls}
-              failedDispatchJobFileIds={pcRender.failedDispatchJobFileIds}
-              retryingDispatchJobFileId={pcRender.retryingDispatchJobFileId}
-              fallingBackJobFileId={pcRender.fallingBackJobFileId}
-              onSyncPcJobs={() => void pcRender.syncPcJobs(false)}
-              onDownloadPcOutput={(file, triggerSave) =>
-                void pcRender.downloadPcOutputVideo(file, triggerSave)
-              }
-              onRetryCloudDispatch={(jobFileId) => void pcRender.retryCloudDispatch(jobFileId)}
-              onFallbackPcJobToCloud={(jobFileId, kind) =>
-                void pcRender.fallbackPcJobToCloud(jobFileId, kind)
-              }
-            />
-          )}
-
-          {activeView === 'studio' && (
-            <StudioView
-              items={queue.items}
-              selectedItemId={studio.selectedStudioId}
-              onSelectItem={studio.setSelectedStudioId}
+              subtitleProfiles={subtitleStyles.profiles}
+              defaultSubtitleStyleId={settings.defaultSubtitleStyleId}
+              onCloudAnalyzeItem={handleCloudAnalyzeItem}
               onToggleCut={studio.handleToggleCut}
               onToggleOverlay={studio.handleToggleOverlay}
               onDeleteOverlay={studio.handleDeleteOverlay}
@@ -600,32 +620,116 @@ export default function App() {
               onFallbackPcJobToCloud={(jobFileId, kind) =>
                 void pcRender.fallbackPcJobToCloud(jobFileId, kind)
               }
-              cloudRenderConfigured={cloudRenderConfigured}
-              isPcOnline={pcRender.isPcOnline}
-              resolvedTarget={pcRender.resolvedTarget}
-              isSendingToPc={Boolean(pcRender.sendingToPcId)}
-              isSendingAnalyze={Boolean(pcRender.sendingAnalyzeId)}
-              sendingTarget={pcRender.sendingTarget}
-              cloudUploadProgress={pcRender.cloudUploadProgress}
-              lastSentPcJob={pcRender.lastSentPcJob}
-              pcJobs={pcRender.pcJobs}
-              failedDispatchJobFileIds={pcRender.failedDispatchJobFileIds}
-              retryingDispatchJobFileId={pcRender.retryingDispatchJobFileId}
-              fallingBackJobFileId={pcRender.fallingBackJobFileId}
               onRequestDriveUpload={queue.handleRequestDriveUpload}
-              exportQuality={settings.exportQuality}
-              onChangeExportQuality={handleChangeExportQuality}
-              tiktokOptions={tiktokOptions}
-              onChangeTikTokOptions={handleChangeTikTokOptions}
-              subtitleProfiles={subtitleStyles.profiles}
-              defaultSubtitleStyleId={settings.defaultSubtitleStyleId}
-              isRendering={studio.isStudioRendering}
-              renderProgress={studio.studioRenderProgress}
-              canUploadToDrive={Boolean(isDriveConnected && settings.folderId)}
-              onBackToQueue={() => setActiveView('queue')}
-              onGoToGallery={() => setActiveView('gallery')}
+              onDownloadPcOutput={(file, triggerSave) =>
+                void pcRender.downloadPcOutputVideo(file, triggerSave)
+              }
+              onDownloadFromDrive={queue.handleDownloadFromDrive}
+              restoringDriveId={queue.restoringDriveId}
               onGoToSettings={() => setActiveView('settings')}
+              onBackToQueue={() => activeProject.setViewedStep('carpeta')}
+              onGoToGallery={() => setActiveView('history')}
+              isDriveAuthExpired={needsReconnect || pcRender.isAuthExpiredPaused}
+              onReconnectDrive={() => void handleReconnectDrive()}
             />
+          )}
+
+          {activeView === 'history' && (
+            <div className="space-y-8" data-testid="history-view">
+              <QueueView
+                items={queue.items}
+                analyticsRecords={queue.analyticsRecords}
+                selectedIds={queue.selectedForCombine}
+                onToggleSelectItem={queue.handleToggleSelectForCombine}
+                onClearSelection={() => queue.setSelectedForCombine([])}
+                onOpenMultiClipComposer={() => queue.setMultiClipModalOpen(true)}
+                onRemoveItem={queue.handleRemoveQueueItem}
+                onClearPending={queue.handleClearPending}
+                stylePreset={stylePreset}
+                onChangeStylePreset={handleChangeStylePreset}
+                customInstruction={customInstruction}
+                onChangeCustomInstruction={setCustomInstruction}
+                analyzeDurationChoice={queueAnalyzeDurationChoice}
+                onChangeAnalyzeDurationChoice={setQueueAnalyzeDurationChoice}
+                analyzeCoverageMode={queueAnalyzeCoverageMode}
+                onChangeAnalyzeCoverageMode={setQueueAnalyzeCoverageMode}
+                tiktokOptions={tiktokOptions}
+                onChangeTikTokOptions={handleChangeTikTokOptions}
+                exportQuality={settings.exportQuality}
+                onChangeExportQuality={handleChangeExportQuality}
+                alreadyEditedCount={queue.alreadyEditedCount}
+                lastScanTime={queue.lastScanTime}
+                isScanning={queue.isScanning}
+                isProcessingAny={queue.isProcessingAny}
+                isDriveConnected={isDriveConnected}
+                folderId={settings.folderId}
+                onScanFolder={queue.handleScanFolder}
+                onProcessItem={queue.processSingleItem}
+                onCloudAnalyzeItem={handleCloudAnalyzeItem}
+                onProcessAllPending={queue.handleProcessAllPending}
+                onOpenStudio={openItemInStudio}
+                onAddLocalFiles={queue.handleAddLocalFiles}
+                onLoadDemo={queue.handleLoadDemo}
+                onGoToSettings={() => setActiveView('settings')}
+                pcJobs={pcRender.pcJobs}
+                pcOutputs={pcRender.pcOutputs}
+                cloudRenderConfigured={cloudRenderConfigured}
+                isPcOnline={pcRender.isPcOnline}
+                resolvedTarget={pcRender.resolvedTarget}
+                sendingAnalyzeId={pcRender.sendingAnalyzeId}
+                cloudUploadProgress={pcRender.cloudUploadProgress}
+                isSyncingPcJobs={pcRender.isSyncingPcJobs}
+                lastPcSyncTime={pcRender.lastPcSyncTime}
+                downloadingOutputId={pcRender.downloadingOutputId}
+                pcOutputPreviewUrls={pcRender.pcOutputPreviewUrls}
+                failedDispatchJobFileIds={pcRender.failedDispatchJobFileIds}
+                retryingDispatchJobFileId={pcRender.retryingDispatchJobFileId}
+                fallingBackJobFileId={pcRender.fallingBackJobFileId}
+                onSyncPcJobs={() => void pcRender.syncPcJobs(false)}
+                onDownloadPcOutput={(file, triggerSave) =>
+                  void pcRender.downloadPcOutputVideo(file, triggerSave)
+                }
+                onRetryCloudDispatch={(jobFileId) => void pcRender.retryCloudDispatch(jobFileId)}
+                onFallbackPcJobToCloud={(jobFileId, kind) =>
+                  void pcRender.fallbackPcJobToCloud(jobFileId, kind)
+                }
+                isDriveAuthExpired={needsReconnect || pcRender.isAuthExpiredPaused}
+                isReconnectingDrive={isLoggingIn}
+                onReconnectDrive={() => void pcRender.reconnectDriveAndResumeSync()}
+              />
+
+              <GalleryView
+                items={queue.items}
+                isDriveConnected={isDriveConnected}
+                folderId={settings.folderId}
+                restoringDriveId={queue.restoringDriveId}
+                onOpenStudio={openItemInStudio}
+                onRequestDriveUpload={queue.handleRequestDriveUpload}
+                onDownloadFromDrive={queue.handleDownloadFromDrive}
+                onLoadDemo={queue.handleLoadDemo}
+                onGoToQueue={() => setActiveView('flow')}
+                onGoToSettings={() => setActiveView('settings')}
+                pcJobs={pcRender.pcJobs}
+                pcOutputs={pcRender.pcOutputs}
+                cloudRenderConfigured={cloudRenderConfigured}
+                isPcOnline={pcRender.isPcOnline}
+                isSyncingPcJobs={pcRender.isSyncingPcJobs}
+                lastPcSyncTime={pcRender.lastPcSyncTime}
+                downloadingOutputId={pcRender.downloadingOutputId}
+                pcOutputPreviewUrls={pcRender.pcOutputPreviewUrls}
+                failedDispatchJobFileIds={pcRender.failedDispatchJobFileIds}
+                retryingDispatchJobFileId={pcRender.retryingDispatchJobFileId}
+                fallingBackJobFileId={pcRender.fallingBackJobFileId}
+                onSyncPcJobs={() => void pcRender.syncPcJobs(false)}
+                onDownloadPcOutput={(file, triggerSave) =>
+                  void pcRender.downloadPcOutputVideo(file, triggerSave)
+                }
+                onRetryCloudDispatch={(jobFileId) => void pcRender.retryCloudDispatch(jobFileId)}
+                onFallbackPcJobToCloud={(jobFileId, kind) =>
+                  void pcRender.fallbackPcJobToCloud(jobFileId, kind)
+                }
+              />
+            </div>
           )}
 
           {activeView === 'settings' && (
@@ -634,8 +738,10 @@ export default function App() {
               onSaveSettings={persistSettings}
               onResetSettings={resetSettings}
               user={user}
+              isDriveConnected={isDriveConnected}
               isLoggingIn={isLoggingIn}
               onGoogleLogin={() => void handleGoogleLogin()}
+              onReconnectDrive={() => void handleReconnectDrive()}
               onGoogleLogout={handleGoogleLogout}
               geminiConfigured={geminiConfigured}
               cloudRenderConfigured={cloudRenderConfigured}
@@ -668,7 +774,7 @@ export default function App() {
       <MobileBottomNav
         activeView={activeView}
         onSelectView={setActiveView}
-        queueCounts={queue.queueCounts}
+        activeTask={activeProject.activeTask}
       />
 
       <MultiClipComposerModal

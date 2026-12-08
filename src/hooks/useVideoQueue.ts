@@ -811,7 +811,7 @@ export function useVideoQueue({
 
         onSelectStudioItem(itemId);
         if (openStudioOnReview) {
-          onNavigateView('studio');
+          onNavigateView('flow');
         }
       } catch (err) {
         if (err instanceof DriveAuthExpiredError) {
@@ -1112,7 +1112,7 @@ export function useVideoQueue({
         });
 
         onSelectStudioItem(combinedId);
-        onNavigateView('studio');
+        onNavigateView('flow');
       } catch (err) {
         if (err instanceof DriveAuthExpiredError) {
           clearAuthSession();
@@ -1189,7 +1189,7 @@ export function useVideoQueue({
     }
     if (pendingIds.length > 0) {
       onSelectStudioItem(pendingIds[0]);
-      onNavigateView('studio');
+      onNavigateView('flow');
     }
   }, [processSingleItem, onError, onSelectStudioItem, onNavigateView]);
 

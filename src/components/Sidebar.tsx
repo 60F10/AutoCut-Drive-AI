@@ -1,16 +1,17 @@
-import { Film, LayoutGrid, ListVideo, LogOut, Radio, Settings } from 'lucide-react';
+import { Clapperboard, History, LogOut, Radio, Settings } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { ActiveView, AppSettings } from '../types';
+import type { ActiveTask } from '../utils/activeTask';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SidebarProps {
   activeView: ActiveView;
   onSelectView: (view: ActiveView) => void;
+  activeTask: ActiveTask;
   settings: AppSettings;
   onToggleAutoWatch: () => void;
   nextScanCountdownSec: number | null;
-  queueCounts: { total: number; pending: number; completed: number; studioReady: number };
   user: User | null;
   isLoggingIn: boolean;
   onGoogleLogin: () => void;
@@ -20,38 +21,34 @@ interface SidebarProps {
 export function Sidebar({
   activeView,
   onSelectView,
+  activeTask,
   settings,
   onToggleAutoWatch,
   nextScanCountdownSec,
-  queueCounts,
   user,
   isLoggingIn,
   onGoogleLogin,
   onGoogleLogout,
 }: SidebarProps) {
+  const showActiveDot =
+    activeTask.status === 'running' || activeTask.status === 'waiting';
+
   const navItems: Array<{
     id: ActiveView;
     label: string;
-    count?: number;
-    icon: typeof ListVideo;
+    showDot?: boolean;
+    icon: typeof Clapperboard;
   }> = [
     {
-      id: 'queue',
-      label: 'Cola de vídeos',
-      count: queueCounts.total,
-      icon: ListVideo,
+      id: 'flow',
+      label: 'Crear',
+      showDot: showActiveDot,
+      icon: Clapperboard,
     },
     {
-      id: 'studio',
-      label: 'Estudio de cortes',
-      count: queueCounts.studioReady,
-      icon: Film,
-    },
-    {
-      id: 'gallery',
-      label: 'Galería',
-      count: queueCounts.completed,
-      icon: LayoutGrid,
+      id: 'history',
+      label: 'Historial',
+      icon: History,
     },
     {
       id: 'settings',
@@ -100,14 +97,12 @@ export function Sidebar({
                   />
                   <span className="truncate">{item.label}</span>
                 </span>
-                {typeof item.count === 'number' && item.count > 0 && (
+                {item.showDot && (
                   <span
-                    className={`font-mono text-xs tabular-nums ${
-                      active ? 'text-[#fcee0a] font-semibold' : 'text-[#8EA2BD]'
-                    }`}
-                  >
-                    {item.count}
-                  </span>
+                    data-testid="sidebar-flow-active-dot"
+                    aria-label="Tarea en curso"
+                    className="h-2 w-2 shrink-0 rounded-full bg-[#00f0ff] shadow-[0_0_8px_rgba(0,240,255,0.85)]"
+                  />
                 )}
               </button>
             );
