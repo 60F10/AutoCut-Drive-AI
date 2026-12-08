@@ -21,6 +21,7 @@ import {
   parseLoudnormMeasurements,
   resolveFinalSubtitles,
   resolveSubtitleStyleWithFonts,
+  runProcess,
   sanitizeOutputFilename,
   verifyRenderedDurations,
 } from './render-core.mjs';
@@ -2634,9 +2635,9 @@ test('Vocabulario de transcripción: clave de caché conserva formato legacy sin
   assert.equal(withVocabA, withVocabSameNormalized);
   assert.notEqual(withVocabA, withVocabMedium);
 
-  // Verify worker/transcribe.py CLI --vocab & build_transcribe_kwargs via python3
+  // Verify worker/transcribe.py CLI --vocab & build_transcribe_kwargs via Python
   const pyCheck = spawnSync(
-    'python3',
+    findPythonBin() || 'python3',
     [
       '-c',
       `import json, sys; sys.path.insert(0, 'worker'); import transcribe; ` +
@@ -3787,6 +3788,54 @@ test('buildSubtitlesFromCutWords: ningún subtítulo durante corte de foto y des
   // 2.0s (video 1) + 2.5s (photo cut) + 0.5s (offset inside video 2) = 5.0s
   assert.equal(blocks[1].start, 5.0);
 });
+
+test('UTF-8 en Python sin PYTHONUTF8: transcribe.py y prepare_images.py escriben "Batán" en UTF-8 y runProcess inyecta PYTHONUTF8 preservando env', async () => {
+  const pythonBin = findPythonBin() || 'python3';
+  const envWithoutUtf8 = { ...process.env };
+  delete envWithoutUtf8.PYTHONUTF8;
+  delete envWithoutUtf8.PYTHONIOENCODING;
+
+  // 1. transcribe.py forces stdout/stderr to UTF-8 even without PYTHONUTF8 in env
+  const transcribeCheck = spawnSync(
+    pythonBin,
+    [
+      '-c',
+      `import sys; sys.path.insert(0, 'worker'); import transcribe; print('Batán')`,
+    ],
+    { env: envWithoutUtf8 }
+  );
+  assert.equal(transcribeCheck.status, 0, transcribeCheck.stderr?.toString('utf8'));
+  assert.equal(transcribeCheck.stdout.toString('utf8').trim(), 'Batán');
+
+  // 2. prepare_images.py also forces stdout/stderr to UTF-8 even without PYTHONUTF8 in env
+  const prepareCheck = spawnSync(
+    pythonBin,
+    [
+      '-c',
+      `import sys; sys.path.insert(0, 'worker'); import prepare_images; print('Batán')`,
+    ],
+    { env: envWithoutUtf8 }
+  );
+  assert.equal(prepareCheck.status, 0, prepareCheck.stderr?.toString('utf8'));
+  assert.equal(prepareCheck.stdout.toString('utf8').trim(), 'Batán');
+
+  // 3. runProcess injects PYTHONUTF8=1 and PYTHONIOENCODING=utf-8 for Python while preserving caller env
+  const proc = await runProcess(
+    pythonBin,
+    [
+      '-c',
+      `import json, os; print(json.dumps({'u': os.environ.get('PYTHONUTF8'), 'io': os.environ.get('PYTHONIOENCODING'), 'custom': os.environ.get('AUTOCUT_TEST_VAR'), 'word': 'Batán'}, ensure_ascii=False))`,
+    ],
+    { env: { ...envWithoutUtf8, AUTOCUT_TEST_VAR: 'ok' } }
+  );
+  assert.equal(proc.code, 0, proc.stderr);
+  const parsed = JSON.parse(proc.stdout.trim());
+  assert.equal(parsed.u, '1');
+  assert.equal(parsed.io, 'utf-8');
+  assert.equal(parsed.custom, 'ok');
+  assert.equal(parsed.word, 'Batán');
+});
+
 
 
 

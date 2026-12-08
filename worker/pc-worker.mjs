@@ -78,11 +78,17 @@ const runtimeConfig = { ...getWorkDirConfig({}), hfHome: '' };
  * Ejecuta `transcribe.py --probe` (sin cargar el modelo) y devuelve { device, computeType } o null.
  */
 export function probeWhisperDevice({ pythonBin, scriptPath, env = process.env, timeoutMs = 30_000 }) {
+  const mergedEnv = {
+    ...process.env,
+    ...(env || {}),
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+  };
   return new Promise((resolve) => {
     execFile(
       pythonBin,
       [scriptPath, '--probe'],
-      { env, timeout: timeoutMs, windowsHide: true },
+      { env: mergedEnv, timeout: timeoutMs, windowsHide: true },
       (error, _stdout, stderr) => {
         if (error) return resolve(null);
         resolve(parseWhisperDeviceLine(stderr));

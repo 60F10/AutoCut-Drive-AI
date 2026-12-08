@@ -640,14 +640,29 @@ export function sliceSubtitlesForSegment(subtitlesData, timelineOffsetSec, cutDu
   return result;
 }
 
+function isPythonCommand(command) {
+  const base = String(command || '').split(/[\\/]/).pop().toLowerCase();
+  return /^python(\d+(\.\d+)*)?(\.exe)?$/.test(base) || base === 'py' || base === 'py.exe';
+}
+
 export function runProcess(command, args, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
+    const spawnOptions = {
       windowsHide: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
       ...options,
-    });
+    };
+    if (isPythonCommand(command)) {
+      spawnOptions.env = {
+        ...process.env,
+        ...(options.env || {}),
+        PYTHONUTF8: '1',
+        PYTHONIOENCODING: 'utf-8',
+      };
+    }
+
+    const child = spawn(command, args, spawnOptions);
 
     let stdout = '';
     let stderr = '';

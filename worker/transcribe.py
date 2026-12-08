@@ -30,6 +30,10 @@ import os
 import sys
 import warnings
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 _HF_UNAUTH_MARKER = "unauthenticated requests"
 
 
