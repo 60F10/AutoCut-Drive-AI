@@ -69,6 +69,12 @@ import {
   resolveProcessTarget,
   type CloudWorkflowFailureRecord,
 } from '../utils/remoteJobsSync';
+import {
+  buildQueueItemFromAnalyzeJob,
+  isAnalyzeJobHidden,
+  removeAnalyzeJobFromHiddenEntries,
+} from '../utils/hydrateFromRemote';
+import { loadHiddenQueueEntries, saveHiddenQueueEntries } from './useVideoQueue';
 import { logError, logInfo, logWarn } from '../services/debugLogger';
 
 interface UsePcRenderJobsParams {
@@ -179,6 +185,7 @@ export function usePcRenderJobs({
   const [retryingDispatchJobFileId, setRetryingDispatchJobFileId] = useState<string | null>(null);
   const [fallingBackJobFileId, setFallingBackJobFileId] = useState<string | null>(null);
   const [downloadingOutputId, setDownloadingOutputId] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
   const [pcOutputPreviewUrls, setPcOutputPreviewUrls] = useState<Record<string, string>>({});
   const [pollIntervalMs, setPollIntervalMs] = useState<number>(BASE_REMOTE_POLL_INTERVAL_MS);
   const [isAuthExpiredPaused, setIsAuthExpiredPaused] = useState<boolean>(false);
@@ -193,6 +200,7 @@ export function usePcRenderJobs({
   });
 
   const previewUrlsRef = useRef<Record<string, string>>({});
+  const downloadingOutputIdRef = useRef<string | null>(null);
   const syncingRef = useRef(false);
   const autoRetriedJobIdsRef = useRef<Set<string>>(new Set());
   const cleanedTempJobsRef = useRef<Set<string>>(new Set());
@@ -208,6 +216,7 @@ export function usePcRenderJobs({
   const isDriveConnectedRef = useRef<boolean>(isDriveConnected);
   const isAuthExpiredPausedRef = useRef<boolean>(isAuthExpiredPaused);
   const pcJobsRef = useRef<PcJobSyncEntry[]>(pcJobs);
+  const analyzeJobsRef = useRef<AnalyzeJobSyncEntry[]>(analyzeJobs);
   const trimmedFolderId = folderId.trim();
   const folderIdRef = useRef<string>(trimmedFolderId);
   const hasActivePcJobs = hasActiveRemoteJobs(pcJobs, analyzeJobs);
@@ -216,6 +225,7 @@ export function usePcRenderJobs({
   isDriveConnectedRef.current = isDriveConnected;
   isAuthExpiredPausedRef.current = isAuthExpiredPaused;
   pcJobsRef.current = pcJobs;
+  analyzeJobsRef.current = analyzeJobs;
   folderIdRef.current = trimmedFolderId;
   hasActivePcJobsRef.current = hasActivePcJobs;
   pollIntervalMsRef.current = pollIntervalMs;
@@ -439,6 +449,8 @@ export function usePcRenderJobs({
         const effectiveJobs = inspection.jobs;
         const effectiveAnalyzeJobs = inspection.analyzeJobs;
 
+        pcJobsRef.current = effectiveJobs;
+        analyzeJobsRef.current = effectiveAnalyzeJobs;
         setPcJobs(effectiveJobs);
         setAnalyzeJobs(effectiveAnalyzeJobs);
         setPcOutputs(snapshot.outputs);
@@ -577,6 +589,8 @@ export function usePcRenderJobs({
 
         // 2. Sync Remote Analyze Jobs (`analyze_*.json` — PC or Cloud)
         let newlyReadyStudioItemId: string | null = null;
+        const hiddenEntries = loadHiddenQueueEntries();
+        const hydratedIdsInThisSync = new Set<string>();
 
         for (const entry of effectiveAnalyzeJobs) {
           const { manifest } = entry;
@@ -638,26 +652,26 @@ export function usePcRenderJobs({
           );
 
           if (manifest.status === 'analyzed' && manifest.plan) {
-            const alreadyApplied = appliedAnalyzeJobIdsRef.current.has(manifest.jobId);
-            if (!alreadyApplied) {
-              appliedAnalyzeJobIdsRef.current.add(manifest.jobId);
+            if (matchingItem) {
+              const alreadyApplied = appliedAnalyzeJobIdsRef.current.has(manifest.jobId);
+              if (!alreadyApplied) {
+                appliedAnalyzeJobIdsRef.current.add(manifest.jobId);
 
-              const convertedPlan = cloudEditPlanToGeminiEditPlan(manifest.plan, {
-                targetDurationSec: manifest.options?.targetDurationSec,
-              });
+                const convertedPlan = cloudEditPlanToGeminiEditPlan(manifest.plan, {
+                  targetDurationSec: manifest.options?.targetDurationSec,
+                });
 
-              const isMulti = Boolean(manifest.isMultiClip || manifest.sourceFiles.length > 1);
-              const baseName =
-                manifest.projectName ||
-                matchingItem?.projectName ||
-                matchingItem?.originalName ||
-                manifest.sourceFiles[0]?.name ||
-                'Video_Remoto';
-              const outputFileName = isMulti
-                ? buildCombinedEditedFilename(baseName, convertedPlan.etiqueta)
-                : buildEditedFilename(baseName, convertedPlan.etiqueta);
+                const isMulti = Boolean(manifest.isMultiClip || manifest.sourceFiles.length > 1);
+                const baseName =
+                  manifest.projectName ||
+                  matchingItem.projectName ||
+                  matchingItem.originalName ||
+                  manifest.sourceFiles[0]?.name ||
+                  'Video_Remoto';
+                const outputFileName = isMulti
+                  ? buildCombinedEditedFilename(baseName, convertedPlan.etiqueta)
+                  : buildEditedFilename(baseName, convertedPlan.etiqueta);
 
-              if (matchingItem) {
                 updateQueueItem(matchingItem.id, {
                   stage: 'review',
                   progress: 100,
@@ -680,77 +694,43 @@ export function usePcRenderJobs({
                   cloudWorkflowRunUrl: undefined,
                 });
                 newlyReadyStudioItemId = matchingItem.id;
-              } else {
-                // Hydrate an analyzed remote job even if the user reloaded the PWA while worker ran
-                const hydratedId = manifest.queueItemId || `cloud-analyzed-${manifest.jobId}`;
-                const hydratedClips: SourceClipRef[] = manifest.sourceFiles.map((sf, idx) => ({
-                  id: `${hydratedId}-clip-${idx}`,
-                  source: 'drive',
-                  driveFileId: sf.driveFileId,
-                  ...(sf.relativePath ? { relativePath: sf.relativePath } : {}),
-                  modifiedTime: sf.modifiedTime,
-                  originalName: sf.name,
-                  mimeType: 'video/mp4',
-                  sizeBytes: 0,
-                }));
 
-                const hydratedItem: QueueItem = {
-                  id: hydratedId,
-                  source: 'drive',
-                  driveFileId: isMulti ? undefined : manifest.sourceFiles[0]?.driveFileId,
-                  isMultiClip: isMulti,
-                  projectName: manifest.projectName,
-                  projectFolderId: manifest.projectFolderId,
-                  projectFolderName: manifest.projectFolderName,
-                  ...(manifest.imageFiles && manifest.imageFiles.length > 0
-                    ? { imageFiles: manifest.imageFiles }
-                    : {}),
-                  originalName: isMulti
-                    ? manifest.projectFolderName
-                      ? manifest.projectFolderName
-                      : manifest.projectName
-                      ? `${manifest.projectName} (${manifest.sourceFiles.length} clips)`
-                      : `${manifest.sourceFiles[0]?.name || 'Multi-Clip'} + ${manifest.sourceFiles.length - 1} más`
-                    : manifest.sourceFiles[0]?.name || 'Vídeo analizado remotamente',
-                  mimeType: 'video/mp4',
-                  sizeBytes: 0,
-                  modifiedTime: manifest.sourceFiles[0]?.modifiedTime || manifest.createdAt,
-                  stage: 'review',
-                  stageDetail: 'Historia lista · Revisa los cortes y renderiza',
-                  progress: 100,
-                  outputFileName,
-                  geminiFileCleaned: true,
-                  analysis: convertedPlan,
-                  sourceClips: isMulti ? hydratedClips : undefined,
-                  stylePreset: manifest.options?.stylePreset,
-                  customInstruction: manifest.options?.customInstruction,
-                  analyzeJobId: manifest.jobId,
-                  analyzeJobFileId: entry.jobFileId,
-                  analyzeJobTarget: analyzeTarget,
-                  analyzeJobCreatedAt: manifest.createdAt,
-                  analyzeJobStatus: 'analyzed',
-                  analyzeJobStage: 'revision',
-                  analyzeJobProgress: 100,
-                  analyzeDurationMode: manifest.options?.durationMode,
-                  analyzeCoverageMode: manifest.options?.coverageMode,
-                  analyzeTargetDurationSec: manifest.options?.targetDurationSec,
-                  lastUpdated: Date.now(),
-                };
+                logInfo('IA', 'Plan multimodal recibido y cargado en Estudio', {
+                  origen: analyzeTarget,
+                  jobId: manifest.jobId,
+                  cortes: convertedPlan.cortes.length,
+                  etiqueta: convertedPlan.etiqueta,
+                });
+              }
+            } else if (!isAnalyzeJobHidden(entry, hiddenEntries)) {
+              // Hydrate an analyzed remote job whenever it is missing from the local queue
+              // (even if its jobId was previously applied), respecting only the hidden list.
+              const hydratedItem = buildQueueItemFromAnalyzeJob(entry, nowMs);
+              if (hydratedItem && !hydratedIdsInThisSync.has(hydratedItem.id)) {
+                hydratedIdsInThisSync.add(hydratedItem.id);
+                appliedAnalyzeJobIdsRef.current.add(manifest.jobId);
 
                 setItems((prev) => {
-                  if (prev.some((it) => it.id === hydratedId || it.analyzeJobId === manifest.jobId)) {
+                  if (
+                    prev.some(
+                      (it) =>
+                        it.id === hydratedItem.id ||
+                        it.analyzeJobId === manifest.jobId ||
+                        it.analyzeJobFileId === entry.jobFileId
+                    )
+                  ) {
                     return prev;
                   }
                   return [hydratedItem, ...prev];
                 });
-              }
 
-              logInfo('IA', 'Plan multimodal recibido y cargado en Estudio', {
-                origen: analyzeTarget,
-                jobId: manifest.jobId,
-                cortes: convertedPlan.cortes.length,
-                etiqueta: convertedPlan.etiqueta,
-              });
+                logInfo('IA', 'Plan multimodal recibido y cargado en Estudio', {
+                  origen: analyzeTarget,
+                  jobId: manifest.jobId,
+                  cortes: hydratedItem.analysis?.cortes.length ?? 0,
+                  etiqueta: hydratedItem.analysis?.etiqueta,
+                });
+              }
             }
           } else if (manifest.status === 'pending' || manifest.status === 'processing') {
             if (matchingItem && matchingItem.stage !== 'completed') {
@@ -2167,6 +2147,10 @@ export function usePcRenderJobs({
 
   const downloadPcOutputVideo = useCallback(
     async (outputFile: DriveFileMeta, triggerSave = false): Promise<string | null> => {
+      if (downloadingOutputIdRef.current) {
+        return null;
+      }
+
       const existingUrl = previewUrlsRef.current[outputFile.id];
       if (existingUrl) {
         if (triggerSave) {
@@ -2184,7 +2168,9 @@ export function usePcRenderJobs({
         return null;
       }
 
+      downloadingOutputIdRef.current = outputFile.id;
       setDownloadingOutputId(outputFile.id);
+      setDownloadProgress((prev) => ({ ...prev, [outputFile.id]: 0 }));
       onError(null);
 
       try {
@@ -2193,10 +2179,27 @@ export function usePcRenderJobs({
           pesoMB: Number(((Number(outputFile.size) || 0) / (1024 * 1024)).toFixed(2)),
         });
 
+        let lastProgressUpdateMs = 0;
+        let lastReportedPct = 0;
+
         const blob = await downloadDriveVideo(
           outputFile.id,
           token,
-          Number(outputFile.size) || 0
+          Number(outputFile.size) || 0,
+          (pct) => {
+            const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+            const now = Date.now();
+            if (
+              clamped !== lastReportedPct &&
+              (clamped >= 100 || now - lastProgressUpdateMs >= 250)
+            ) {
+              lastProgressUpdateMs = now;
+              lastReportedPct = clamped;
+              setDownloadProgress((prev) =>
+                prev[outputFile.id] === clamped ? prev : { ...prev, [outputFile.id]: clamped }
+              );
+            }
+          }
         );
         const objectUrl = URL.createObjectURL(blob);
         previewUrlsRef.current[outputFile.id] = objectUrl;
@@ -2227,10 +2230,90 @@ export function usePcRenderJobs({
         }
         return null;
       } finally {
+        downloadingOutputIdRef.current = null;
         setDownloadingOutputId(null);
+        setDownloadProgress((prev) => {
+          if (!(outputFile.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[outputFile.id];
+          return next;
+        });
       }
     },
     [resolveDriveToken, clearAuthSession, onError]
+  );
+
+  const openRemoteAnalyze = useCallback(
+    (jobFileId: string): string | null => {
+      const entry = analyzeJobsRef.current.find((item) => item.jobFileId === jobFileId);
+      if (!entry) return null;
+
+      const { manifest } = entry;
+      if (manifest.status !== 'analyzed' || !manifest.plan) {
+        return null;
+      }
+
+      const matchingItem = itemsRef.current.find(
+        (it) =>
+          (it.analyzeJobFileId && it.analyzeJobFileId === entry.jobFileId) ||
+          (it.analyzeJobId && it.analyzeJobId === manifest.jobId) ||
+          (manifest.queueItemId && it.id === manifest.queueItemId)
+      );
+      if (matchingItem) {
+        return matchingItem.id;
+      }
+
+      const hydratedItem = buildQueueItemFromAnalyzeJob(entry);
+      if (!hydratedItem) return null;
+
+      appliedAnalyzeJobIdsRef.current.add(manifest.jobId);
+
+      const currentHidden = loadHiddenQueueEntries();
+      const nextHidden = removeAnalyzeJobFromHiddenEntries(entry, currentHidden);
+      if (nextHidden.length !== currentHidden.length) {
+        saveHiddenQueueEntries(nextHidden);
+      }
+
+      setItems((prev) => {
+        if (
+          prev.some(
+            (it) =>
+              it.id === hydratedItem.id ||
+              it.analyzeJobId === manifest.jobId ||
+              it.analyzeJobFileId === entry.jobFileId
+          )
+        ) {
+          return prev;
+        }
+        return [hydratedItem, ...prev];
+      });
+
+      return hydratedItem.id;
+    },
+    [itemsRef, setItems]
+  );
+
+  const openRemoteRender = useCallback(
+    (jobFileId: string): string | null => {
+      const renderEntry = pcJobsRef.current.find((item) => item.jobFileId === jobFileId);
+      if (!renderEntry) return null;
+
+      const queueItemId = renderEntry.manifest.queueItemId;
+      if (!queueItemId) return null;
+
+      const matchingAnalyze =
+        analyzeJobsRef.current.find(
+          (entry) =>
+            entry.manifest.queueItemId === queueItemId &&
+            entry.manifest.status === 'analyzed' &&
+            Boolean(entry.manifest.plan)
+        ) ||
+        analyzeJobsRef.current.find((entry) => entry.manifest.queueItemId === queueItemId);
+
+      if (!matchingAnalyze) return null;
+      return openRemoteAnalyze(matchingAnalyze.jobFileId);
+    },
+    [openRemoteAnalyze]
   );
 
   const reconnectDriveAndResumeSync = useCallback(async (): Promise<boolean> => {
@@ -2312,6 +2395,7 @@ export function usePcRenderJobs({
     retryingDispatchJobFileId,
     fallingBackJobFileId,
     downloadingOutputId,
+    downloadProgress,
     pcOutputPreviewUrls,
     hasActivePcJobs,
     sendItemToRender,
@@ -2323,6 +2407,8 @@ export function usePcRenderJobs({
     retryCloudDispatch,
     fallbackPcJobToCloud,
     syncPcJobs,
+    openRemoteAnalyze,
+    openRemoteRender,
     reconnectDriveAndResumeSync,
     downloadPcOutputVideo,
   };

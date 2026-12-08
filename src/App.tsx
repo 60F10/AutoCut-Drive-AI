@@ -657,6 +657,36 @@ export default function App() {
                 pcOutputs={pcRender.pcOutputs}
                 activeItemId={activeProject.activeItemId}
                 onOpenItem={openItemInStudio}
+                onOpenRemoteAnalyze={(id) => {
+                  const itemId = pcRender.openRemoteAnalyze(id);
+                  if (itemId) {
+                    openItemInStudio(itemId);
+                    return itemId;
+                  }
+                  reportError('Este análisis aún no está listo.');
+                  return null;
+                }}
+                onOpenRemoteRender={(id) => {
+                  const itemId = pcRender.openRemoteRender(id);
+                  if (itemId) {
+                    openItemInStudio(itemId);
+                    return itemId;
+                  }
+                  const renderEntry = pcRender.pcJobs.find((j) => j.jobFileId === id);
+                  const hasMp4 = Boolean(
+                    renderEntry?.outputFile ||
+                      (renderEntry?.manifest.outputDriveId &&
+                        pcRender.pcOutputs.some((o) => o.id === renderEntry.manifest.outputDriveId)) ||
+                      (renderEntry?.manifest.outputFileName &&
+                        pcRender.pcOutputs.some((o) => o.name === renderEntry.manifest.outputFileName))
+                  );
+                  if (!hasMp4) {
+                    reportError('Este análisis aún no está listo.');
+                  }
+                  return null;
+                }}
+                downloadingOutputId={pcRender.downloadingOutputId}
+                downloadProgress={pcRender.downloadProgress}
                 onDownloadPcOutput={(file, triggerSave) =>
                   void pcRender.downloadPcOutputVideo(file, triggerSave)
                 }

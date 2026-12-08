@@ -7,8 +7,10 @@ import {
   Clock,
   CloudUpload,
   Download,
+  ExternalLink,
   Film,
   Layers,
+  Loader2,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -33,6 +35,10 @@ export interface HistoryViewProps {
   pcOutputs: DriveFileMeta[];
   activeItemId: string | null;
   onOpenItem: (id: string) => void;
+  onOpenRemoteAnalyze: (jobFileId: string) => string | null | void;
+  onOpenRemoteRender: (jobFileId: string) => string | null | void;
+  downloadingOutputId: string | null;
+  downloadProgress: Record<string, number>;
   onDownloadPcOutput: (outputFile: DriveFileMeta, triggerSave?: boolean) => void;
   onRequestDriveUpload: (itemId: string) => void;
   onOpenCleanup?: () => void;
@@ -46,10 +52,15 @@ interface PreviousAttempt {
   detail: string | null;
 }
 
+type HistoryRowSourceKind = 'analyze' | 'render' | 'item' | 'output';
+
 interface HistoryRow {
   rowKey: string;
   bucket: HistoryBucket;
   itemId: string | null;
+  sourceJobFileId: string | null;
+  sourceKind: HistoryRowSourceKind;
+  analyzeStatus?: AnalyzeJobSyncEntry['manifest']['status'];
   title: string;
   projectLabel: string;
   timestampMs: number | null;
@@ -60,6 +71,7 @@ interface HistoryRow {
   isAnalyzeOnly: boolean;
   previousAttempts: PreviousAttempt[];
   downloadableOutput?: DriveFileMeta;
+  driveWebViewLink?: string;
   canUploadToDrive: boolean;
 }
 
@@ -228,6 +240,23 @@ function statusTextClass(tone: HistoryRow['statusTone']): string {
   }
 }
 
+function actionLabelForRow(row: HistoryRow): string {
+  if (row.bucket === 'listos') return 'Ver';
+  if (row.bucket === 'con_error') return 'Reintentar';
+  return 'Continuar';
+}
+
+function safeHttpsUrl(url?: string | null): string | null {
+  const trimmed = nonEmptyTrimmed(url);
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
 function renderGroupKeyForJob(entry: PcJobSyncEntry): string {
   const queueId = nonEmptyTrimmed(entry.manifest.queueItemId);
   if (queueId) return `queue:${queueId}`;
@@ -292,6 +321,10 @@ export function HistoryView({
   pcOutputs,
   activeItemId,
   onOpenItem,
+  onOpenRemoteAnalyze,
+  onOpenRemoteRender,
+  downloadingOutputId,
+  downloadProgress,
   onDownloadPcOutput,
   onRequestDriveUpload,
   onOpenCleanup,
@@ -487,6 +520,13 @@ export function HistoryView({
         rowKey: `item:${item.id}`,
         bucket,
         itemId: item.id,
+        sourceJobFileId:
+          matchedRender?.jobFileId ??
+          matchedAnalyze?.jobFileId ??
+          item.pcJobFileId ??
+          item.analyzeJobFileId ??
+          null,
+        sourceKind: 'item',
         title,
         projectLabel,
         timestampMs,
@@ -497,6 +537,13 @@ export function HistoryView({
         isAnalyzeOnly: false,
         previousAttempts: buildAttemptsList(matchedRender, matchedAnalyze),
         downloadableOutput: bucket === 'listos' ? matchedOutput : undefined,
+        driveWebViewLink:
+          bucket === 'listos'
+            ? matchedOutput?.webViewLink ??
+              item.pcOutputWebViewLink ??
+              item.uploadedWebViewLink ??
+              matchedRender?.manifest.outputWebViewLink
+            : undefined,
         canUploadToDrive:
           bucket === 'listos' && Boolean(nonEmptyTrimmed(item.editedUrl)) && !hasDriveOutput,
       });
@@ -560,6 +607,8 @@ export function HistoryView({
         rowKey: `render:${job.jobFileId}`,
         bucket,
         itemId: null,
+        sourceJobFileId: job.jobFileId,
+        sourceKind: 'render',
         title:
           nonEmptyTrimmed(job.manifest.title) ??
           nonEmptyTrimmed(job.manifest.outputFileName) ??
@@ -576,6 +625,10 @@ export function HistoryView({
         isAnalyzeOnly: false,
         previousAttempts: buildAttemptsList(job, pairedAnalyze),
         downloadableOutput: bucket === 'listos' ? matchedOutput : undefined,
+        driveWebViewLink:
+          bucket === 'listos'
+            ? matchedOutput?.webViewLink ?? job.manifest.outputWebViewLink
+            : undefined,
         canUploadToDrive: false,
       });
     }
@@ -620,6 +673,9 @@ export function HistoryView({
         rowKey: `analyze:${job.jobFileId}`,
         bucket,
         itemId: null,
+        sourceJobFileId: job.jobFileId,
+        sourceKind: 'analyze',
+        analyzeStatus: status,
         title:
           nonEmptyTrimmed(job.manifest.plan?.titulo) ??
           nonEmptyTrimmed(job.manifest.projectName) ??
@@ -650,6 +706,8 @@ export function HistoryView({
         rowKey: `output:${out.id}`,
         bucket: 'listos',
         itemId: null,
+        sourceJobFileId: null,
+        sourceKind: 'output',
         title: nonEmptyTrimmed(out.name) ?? 'Vídeo en Drive',
         projectLabel: nonEmptyTrimmed(out.parentFolderName) ?? '_AutoCut_Output',
         timestampMs: parseIsoMs(out.modifiedTime),
@@ -660,6 +718,7 @@ export function HistoryView({
         isAnalyzeOnly: false,
         previousAttempts: [],
         downloadableOutput: out,
+        driveWebViewLink: out.webViewLink,
         canUploadToDrive: false,
       });
     }
@@ -774,13 +833,51 @@ export function HistoryView({
                           const isActive = Boolean(row.itemId && row.itemId === activeItemId);
                           const hasPrevious = row.previousAttempts.length > 0;
                           const attemptsExpanded = Boolean(expandedAttemptKeys[row.rowKey]);
-                          const canOpen = Boolean(row.itemId);
-                          const canRowClick = canOpen || Boolean(row.downloadableOutput);
+                          const canOpenRemoteAnalyze =
+                            row.sourceKind === 'analyze' &&
+                            Boolean(row.sourceJobFileId) &&
+                            row.analyzeStatus === 'analyzed';
+                          const canOpenRemoteRender =
+                            row.sourceKind === 'render' && Boolean(row.sourceJobFileId);
+                          const canRowClick =
+                            Boolean(row.itemId) ||
+                            canOpenRemoteAnalyze ||
+                            canOpenRemoteRender ||
+                            Boolean(row.downloadableOutput);
+
+                          const actionLabel = actionLabelForRow(row);
+                          const outputId = row.downloadableOutput?.id ?? null;
+                          const isDownloadingThis = Boolean(
+                            outputId && downloadingOutputId === outputId
+                          );
+                          const isAnyDownloadInProgress = downloadingOutputId !== null;
+                          const downloadPct = outputId ? downloadProgress[outputId] : undefined;
+                          const driveWebViewUrl = safeHttpsUrl(
+                            row.downloadableOutput?.webViewLink ?? row.driveWebViewLink
+                          );
+                          const hasSecondaryActions = Boolean(
+                            row.downloadableOutput ||
+                              driveWebViewUrl ||
+                              (row.canUploadToDrive && row.itemId)
+                          );
 
                           const handleRowActivate = () => {
                             if (row.itemId) {
                               onOpenItem(row.itemId);
-                            } else if (row.downloadableOutput) {
+                              return;
+                            }
+                            if (canOpenRemoteAnalyze && row.sourceJobFileId) {
+                              onOpenRemoteAnalyze(row.sourceJobFileId);
+                              return;
+                            }
+                            if (canOpenRemoteRender && row.sourceJobFileId) {
+                              const opened = onOpenRemoteRender(row.sourceJobFileId);
+                              if (!opened && row.downloadableOutput) {
+                                onDownloadPcOutput(row.downloadableOutput, true);
+                              }
+                              return;
+                            }
+                            if (row.downloadableOutput) {
                               onDownloadPcOutput(row.downloadableOutput, true);
                             }
                           };
@@ -791,13 +888,13 @@ export function HistoryView({
                               data-testid={`history-row-${row.rowKey}`}
                               className={isActive ? 'bg-[#00f0ff]/[0.07]' : undefined}
                             >
-                              <div className="flex items-center gap-2 px-3 sm:px-4 py-1.5">
+                              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 px-3 sm:px-4 py-1.5">
                                 <button
                                   type="button"
                                   onClick={handleRowActivate}
                                   disabled={!canRowClick}
                                   aria-current={isActive ? 'true' : undefined}
-                                  className="flex flex-1 min-w-0 min-h-[56px] items-center gap-3 py-1.5 text-left rounded-sm hover:bg-[#00f0ff]/[0.04] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00f0ff] disabled:cursor-default transition-colors"
+                                  className="flex flex-1 min-w-[220px] min-h-[56px] items-center gap-3 py-1.5 text-left rounded-sm hover:bg-[#00f0ff]/[0.04] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00f0ff] disabled:cursor-default transition-colors"
                                 >
                                   <RowThumbnail
                                     thumbnailUrl={row.thumbnailUrl}
@@ -820,37 +917,108 @@ export function HistoryView({
                                     </div>
                                   </div>
 
-                                  <span
-                                    className={`font-mono text-[11px] font-medium whitespace-nowrap shrink-0 ${statusTextClass(
-                                      row.statusTone
-                                    )}`}
-                                  >
-                                    {row.statusLabel}
-                                  </span>
+                                  <div className="flex flex-col items-end gap-0.5 shrink-0">
+                                    <span
+                                      className={`font-mono text-[11px] font-medium whitespace-nowrap ${statusTextClass(
+                                        row.statusTone
+                                      )}`}
+                                    >
+                                      {row.statusLabel}
+                                    </span>
+                                    <span
+                                      className={`inline-flex items-center gap-0.5 text-[11px] font-medium whitespace-nowrap ${
+                                        canRowClick ? 'text-[#EEF5FF]' : 'text-[#6A7E99]'
+                                      }`}
+                                    >
+                                      <span>{actionLabel}</span>
+                                      {canRowClick && (
+                                        <ChevronRight
+                                          className="h-3 w-3 text-[#00f0ff]"
+                                          aria-hidden="true"
+                                        />
+                                      )}
+                                    </span>
+                                  </div>
                                 </button>
 
-                                {row.downloadableOutput && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onDownloadPcOutput(row.downloadableOutput!, true)}
-                                    aria-label={`Descargar ${row.title}`}
-                                    title="Descargar MP4"
-                                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-[#8EA2BD] hover:bg-[#00f0ff]/10 hover:text-[#00f0ff] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00f0ff] transition-colors"
-                                  >
-                                    <Download className="h-4 w-4" aria-hidden="true" />
-                                  </button>
-                                )}
+                                {hasSecondaryActions && (
+                                  <div className="flex items-center gap-1.5 pl-[60px] sm:pl-0 pb-1 sm:pb-0 shrink-0">
+                                    {row.downloadableOutput && (
+                                      <button
+                                        type="button"
+                                        disabled={isAnyDownloadInProgress}
+                                        onClick={() =>
+                                          onDownloadPcOutput(row.downloadableOutput!, true)
+                                        }
+                                        aria-label={
+                                          isDownloadingThis
+                                            ? `Descargando ${row.title} ${downloadPct ?? 0} %`
+                                            : `Descargar ${row.title}`
+                                        }
+                                        title={
+                                          isDownloadingThis
+                                            ? 'Descargando MP4...'
+                                            : 'Descargar MP4'
+                                        }
+                                        className={`inline-flex min-h-[44px] sm:min-h-[36px] shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00f0ff] transition-colors whitespace-nowrap tabular-nums ${
+                                          isDownloadingThis
+                                            ? 'border-[#00f0ff]/60 bg-[#00f0ff]/12 text-[#00f0ff] cursor-wait'
+                                            : 'border-[#00f0ff]/25 bg-[#05060a]/70 text-[#8EA2BD] hover:border-[#00f0ff]/65 hover:bg-[#00f0ff]/10 hover:text-[#00f0ff] disabled:opacity-40 disabled:cursor-not-allowed'
+                                        }`}
+                                      >
+                                        {isDownloadingThis ? (
+                                          <>
+                                            <Loader2
+                                              className="h-3.5 w-3.5 shrink-0 animate-spin"
+                                              aria-hidden="true"
+                                            />
+                                            <span>{`Descargando ${downloadPct ?? 0} %`}</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Download
+                                              className="h-3.5 w-3.5 shrink-0"
+                                              aria-hidden="true"
+                                            />
+                                            <span>Descargar</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    )}
 
-                                {row.canUploadToDrive && row.itemId && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onRequestDriveUpload(row.itemId!)}
-                                    aria-label={`Subir ${row.title} a Drive`}
-                                    title="Subir a Google Drive"
-                                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-[#8EA2BD] hover:bg-[#00f0ff]/10 hover:text-[#00f0ff] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00f0ff] transition-colors"
-                                  >
-                                    <CloudUpload className="h-4 w-4" aria-hidden="true" />
-                                  </button>
+                                    {driveWebViewUrl && (
+                                      <a
+                                        href={driveWebViewUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        aria-label={`Abrir ${row.title} en Drive`}
+                                        title="Abrir en Google Drive"
+                                        className="inline-flex min-h-[44px] sm:min-h-[36px] shrink-0 items-center gap-1.5 rounded-md border border-[#00f0ff]/25 bg-[#05060a]/70 px-2.5 text-xs font-medium text-[#EEF5FF] hover:border-[#00f0ff]/65 hover:text-[#00f0ff] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00f0ff] transition-colors whitespace-nowrap"
+                                      >
+                                        <ExternalLink
+                                          className="h-3.5 w-3.5 shrink-0 text-[#00f0ff]"
+                                          aria-hidden="true"
+                                        />
+                                        <span>Abrir en Drive</span>
+                                      </a>
+                                    )}
+
+                                    {row.canUploadToDrive && row.itemId && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onRequestDriveUpload(row.itemId!)}
+                                        aria-label={`Subir ${row.title} a Drive`}
+                                        title="Subir a Google Drive"
+                                        className="inline-flex min-h-[44px] sm:min-h-[36px] shrink-0 items-center gap-1.5 rounded-md border border-[#00f0ff]/25 bg-[#05060a]/70 px-2.5 text-xs font-medium text-[#8EA2BD] hover:border-[#00f0ff]/65 hover:bg-[#00f0ff]/10 hover:text-[#00f0ff] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00f0ff] transition-colors whitespace-nowrap"
+                                      >
+                                        <CloudUpload
+                                          className="h-3.5 w-3.5 shrink-0"
+                                          aria-hidden="true"
+                                        />
+                                        <span>Subir</span>
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
                               </div>
 
