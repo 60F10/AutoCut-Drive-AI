@@ -6,6 +6,7 @@ import {
   Cloud,
   Cpu,
   ExternalLink,
+  Eye,
   Film,
   Folder,
   HardDrive,
@@ -15,6 +16,7 @@ import {
   RotateCcw,
   Save,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Zap,
 } from 'lucide-react';
@@ -68,6 +70,8 @@ interface SettingsViewProps {
   cacheStats: VideoCacheStats;
   isClearingCache: boolean;
   onClearVideoCache: () => void;
+  onOpenCleanup: () => void;
+  onUnhideAll: () => void;
   onCopyDiagnosticReport: () => Promise<boolean>;
   subtitleProfiles: SubtitleStyleProfile[];
   driveFonts: string[];
@@ -114,6 +118,8 @@ export function SettingsView({
   cacheStats,
   isClearingCache,
   onClearVideoCache,
+  onOpenCleanup,
+  onUnhideAll,
   onCopyDiagnosticReport,
   subtitleProfiles,
   driveFonts,
@@ -154,6 +160,13 @@ export function SettingsView({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [logStats, setLogStats] = useState<DebugLogStats>(() => getDebugLogStats());
   const [copiedReport, setCopiedReport] = useState(false);
+  const [unhiddenNotice, setUnhiddenNotice] = useState(false);
+
+  const handleUnhideAllClick = () => {
+    onUnhideAll();
+    setUnhiddenNotice(true);
+    window.setTimeout(() => setUnhiddenNotice(false), 2600);
+  };
 
   useEffect(() => {
     setLogStats(getDebugLogStats());
@@ -1132,43 +1145,92 @@ export function SettingsView({
           </div>
         </section>
 
-        {/* IndexedDB Local Video Cache */}
+        {/* Limpieza Card (Cleanup Sheet + Unhide Videos + IndexedDB Local Video Cache) */}
         <section
-          data-testid="video-cache-card"
-          className="cyber-panel rounded-md p-5 sm:p-6 space-y-4"
+          data-testid="settings-cleanup-card"
+          className="cyber-panel rounded-md p-5 sm:p-6 space-y-5"
         >
           <div className="flex items-start gap-3">
-            <HardDrive className="h-5 w-5 text-[#00f0ff] shrink-0 mt-0.5" />
+            <Sparkles className="h-5 w-5 text-[#00f0ff] shrink-0 mt-0.5" />
             <div className="space-y-1">
               <h2 className="font-display text-base font-semibold text-[#EEF5FF]">
-                Caché local de vídeos (IndexedDB)
+                Limpieza
               </h2>
               <p className="text-xs text-[#94A8C4] leading-relaxed">
-                Los últimos {cacheStats.maxItems} MP4 renderizados se guardan en tu dispositivo para reproducirlos y descargarlos incluso tras recargar la app. Los más antiguos se limpian automáticamente sin borrar los metadatos ni tus enlaces de Drive.
+                Limpia trabajos antiguos o con error, vuelve a mostrar vídeos ocultos de la carpeta y gestiona la caché local de tu dispositivo.
               </p>
             </div>
           </div>
 
-          <div className="flex items-center justify-between rounded-md border border-[#00f0ff]/25 bg-[#05060a] px-4 py-3 text-xs">
-            <span className="text-[#8EA2BD]">Espacio usado</span>
-            <span
-              data-testid="video-cache-stats"
-              className="font-mono font-semibold tabular-nums text-[#fcee0a]"
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={onOpenCleanup}
+              data-testid="settings-open-cleanup-btn"
+              className="cyber-btn-primary inline-flex min-h-[44px] w-full items-center justify-center gap-2 px-3.5 text-xs whitespace-nowrap"
             >
-              {cacheStats.count} / {cacheStats.maxItems} vídeos · {formatBytes(cacheStats.totalBytes)}
-            </span>
+              <Sparkles className="h-4 w-4" />
+              Abrir limpieza
+            </button>
+
+            <button
+              type="button"
+              onClick={handleUnhideAllClick}
+              data-testid="settings-unhide-all-btn"
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-md border border-[#00f0ff]/30 bg-[#05060a] px-3.5 text-xs font-medium text-[#EEF5FF] hover:border-[#00f0ff]/65 hover:text-[#00f0ff] transition-colors whitespace-nowrap"
+            >
+              {unhiddenNotice ? (
+                <>
+                  <Check className="h-4 w-4 text-[#34d399]" />
+                  Vídeos ocultos mostrados
+                </>
+              ) : (
+                <>
+                  <Eye className="h-4 w-4 text-[#00f0ff]" />
+                  Mostrar vídeos ocultos
+                </>
+              )}
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onClearVideoCache}
-            disabled={cacheStats.count === 0 || isClearingCache}
-            data-testid="clear-video-cache-btn"
-            className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-md border border-[#ff2a85]/35 bg-[#05060a] px-3 text-xs font-medium text-[#EEF5FF] hover:border-[#ff2a85]/70 hover:bg-[#ff2a85]/12 disabled:opacity-45 transition-colors"
+          {/* IndexedDB Local Video Cache (moved inside Limpieza card) */}
+          <div
+            data-testid="video-cache-card"
+            className="pt-4 border-t border-[#00f0ff]/20 space-y-3.5"
           >
-            <Trash2 className="h-3.5 w-3.5 text-[#ff2a85]" />
-            {isClearingCache ? 'Vaciando caché...' : 'Vaciar caché de vídeos'}
-          </button>
+            <div className="flex items-start gap-2.5">
+              <HardDrive className="h-4 w-4 text-[#00f0ff] shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="font-display text-sm font-semibold text-[#EEF5FF]">
+                  Caché local de vídeos (IndexedDB)
+                </h3>
+                <p className="text-xs text-[#94A8C4] leading-relaxed">
+                  Los últimos {cacheStats.maxItems} MP4 renderizados se guardan en tu dispositivo para reproducirlos y descargarlos incluso tras recargar la app. Los más antiguos se limpian automáticamente sin borrar los metadatos ni tus enlaces de Drive.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between rounded-md border border-[#00f0ff]/25 bg-[#05060a] px-4 py-3 text-xs">
+              <span className="text-[#8EA2BD]">Espacio usado</span>
+              <span
+                data-testid="video-cache-stats"
+                className="font-mono font-semibold tabular-nums text-[#fcee0a]"
+              >
+                {cacheStats.count} / {cacheStats.maxItems} vídeos · {formatBytes(cacheStats.totalBytes)}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClearVideoCache}
+              disabled={cacheStats.count === 0 || isClearingCache}
+              data-testid="clear-video-cache-btn"
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-md border border-[#ff2a85]/35 bg-[#05060a] px-3 text-xs font-medium text-[#EEF5FF] hover:border-[#ff2a85]/70 hover:bg-[#ff2a85]/12 disabled:opacity-45 transition-colors"
+            >
+              <Trash2 className="h-3.5 w-3.5 text-[#ff2a85]" />
+              {isClearingCache ? 'Vaciando caché...' : 'Vaciar caché de vídeos'}
+            </button>
+          </div>
         </section>
 
         <section className="cyber-panel rounded-md p-5 sm:p-6 space-y-3">

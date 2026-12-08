@@ -50,6 +50,92 @@ import { logError, logInfo } from '../services/debugLogger';
 
 const ANALYTICS_STORAGE_KEY = 'autocut_drive_ai_analytics_v1';
 const GALLERY_ITEMS_STORAGE_KEY = 'autocut_drive_ai_gallery_items_v1';
+export const HIDDEN_QUEUE_ITEMS_STORAGE_KEY = 'autocut_drive_ai_queue_hidden_v1';
+
+export interface HiddenQueueEntry {
+  driveFileId: string;
+  modifiedTime?: string;
+}
+
+export function loadHiddenQueueEntries(
+  storage?: Pick<Storage, 'getItem'> | null
+): HiddenQueueEntry[] {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    if (!store) return [];
+    const raw = store.getItem(HIDDEN_QUEUE_ITEMS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const result: HiddenQueueEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const driveFileId =
+        typeof (item as HiddenQueueEntry).driveFileId === 'string'
+          ? (item as HiddenQueueEntry).driveFileId.trim()
+          : '';
+      if (!driveFileId || seen.has(driveFileId)) continue;
+      seen.add(driveFileId);
+      const modifiedTime =
+        typeof (item as HiddenQueueEntry).modifiedTime === 'string' &&
+        (item as HiddenQueueEntry).modifiedTime!.trim().length > 0
+          ? (item as HiddenQueueEntry).modifiedTime
+          : undefined;
+      result.push(modifiedTime ? { driveFileId, modifiedTime } : { driveFileId });
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+export function saveHiddenQueueEntries(
+  entries: HiddenQueueEntry[],
+  storage?: Pick<Storage, 'setItem'> | null
+): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    if (!store) return;
+    store.setItem(HIDDEN_QUEUE_ITEMS_STORAGE_KEY, JSON.stringify(entries));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function mergeHiddenQueueEntries(
+  existing: HiddenQueueEntry[],
+  additions: HiddenQueueEntry[]
+): HiddenQueueEntry[] {
+  const byId = new Map<string, HiddenQueueEntry>();
+  for (const entry of existing) {
+    if (entry?.driveFileId) {
+      byId.set(entry.driveFileId, entry);
+    }
+  }
+  for (const entry of additions) {
+    const id = entry?.driveFileId?.trim();
+    if (!id) continue;
+    byId.set(
+      id,
+      entry.modifiedTime ? { driveFileId: id, modifiedTime: entry.modifiedTime } : { driveFileId: id }
+    );
+  }
+  return Array.from(byId.values());
+}
+
+/**
+ * Returns true if `driveFileId` is in `hiddenEntries` and its `modifiedTime` has NOT changed.
+ */
+export function isDriveFileHidden(
+  hiddenEntries: HiddenQueueEntry[],
+  driveFileId: string,
+  modifiedTime?: string
+): boolean {
+  const match = hiddenEntries.find((entry) => entry.driveFileId === driveFileId);
+  if (!match) return false;
+  return (match.modifiedTime ?? '') === (modifiedTime ?? '');
+}
 
 function loadInitialAnalytics(): AnalyticsRecord[] {
   try {
@@ -141,9 +227,14 @@ export function useVideoQueue({
   const [isUploadingToDrive, setIsUploadingToDrive] = useState(false);
   const [nextScanCountdownSec, setNextScanCountdownSec] = useState<number | null>(null);
   const [heavyVideoWarning, setHeavyVideoWarning] = useState<string | null>(null);
+  const [hiddenEntries, setHiddenEntries] = useState<HiddenQueueEntry[]>(() =>
+    loadHiddenQueueEntries()
+  );
 
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const hiddenEntriesRef = useRef<HiddenQueueEntry[]>(hiddenEntries);
+  hiddenEntriesRef.current = hiddenEntries;
 
   // Rehydrate cached MP4 Blobs from IndexedDB on startup so Gallery survives reloads
   useEffect(() => {
@@ -394,6 +485,40 @@ export function useVideoQueue({
         totalDrive: files.length,
       });
 
+      const currentHidden = hiddenEntriesRef.current;
+      const hiddenIdSet = new Set(currentHidden.map((e) => e.driveFileId));
+      const reappearedDriveIds = new Set<string>();
+
+      const visiblePendingProjects = pendingProjects.filter((project) => {
+        const modTime = project.videos[0]?.modifiedTime;
+        if (isDriveFileHidden(currentHidden, project.folderId, modTime)) {
+          return false;
+        }
+        if (hiddenIdSet.has(project.folderId)) {
+          reappearedDriveIds.add(project.folderId);
+        }
+        return true;
+      });
+
+      const visiblePending = pending.filter((file) => {
+        if (isDriveFileHidden(currentHidden, file.id, file.modifiedTime)) {
+          return false;
+        }
+        if (hiddenIdSet.has(file.id)) {
+          reappearedDriveIds.add(file.id);
+        }
+        return true;
+      });
+
+      if (reappearedDriveIds.size > 0) {
+        const nextHidden = currentHidden.filter(
+          (entry) => !reappearedDriveIds.has(entry.driveFileId)
+        );
+        hiddenEntriesRef.current = nextHidden;
+        setHiddenEntries(nextHidden);
+        saveHiddenQueueEntries(nextHidden);
+      }
+
       setItems((prev) => {
         const existingDriveIds = new Set(
           prev.filter((i) => i.driveFileId).map((i) => i.driveFileId as string)
@@ -403,7 +528,7 @@ export function useVideoQueue({
         );
 
         const now = Date.now();
-        const newlyDetectedProjects: QueueItem[] = pendingProjects
+        const newlyDetectedProjects: QueueItem[] = visiblePendingProjects
           .filter((project) => !existingProjectFolderIds.has(project.folderId))
           .map((project) => {
             const sourceClips: SourceClipRef[] = project.videos.map((video, idx) => ({
@@ -454,7 +579,7 @@ export function useVideoQueue({
             };
           });
 
-        const newlyDetected: QueueItem[] = pending
+        const newlyDetected: QueueItem[] = visiblePending
           .filter((file) => !existingDriveIds.has(file.id))
           .map((file) => ({
             id: `drive-${file.id}`,
@@ -636,6 +761,80 @@ export function useVideoQueue({
       return merged;
     });
   }, [onError, onSelectStudioItem]);
+
+  const removeItems = useCallback(
+    (ids: string[]) => {
+      if (!Array.isArray(ids) || ids.length === 0) return;
+      const idSet = new Set(ids.filter((id) => typeof id === 'string' && id.length > 0));
+      if (idSet.size === 0) return;
+
+      const removedItems = itemsRef.current.filter((item) => idSet.has(item.id));
+      itemsRef.current = itemsRef.current.filter((item) => !idSet.has(item.id));
+
+      for (const item of removedItems) {
+        if (item.rawUrl) {
+          try {
+            URL.revokeObjectURL(item.rawUrl);
+          } catch {
+            // ignore
+          }
+        }
+        if (item.editedUrl) {
+          try {
+            URL.revokeObjectURL(item.editedUrl);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const entriesToHide: HiddenQueueEntry[] = [];
+      for (const item of removedItems) {
+        if (item.driveFileId) {
+          entriesToHide.push(
+            item.modifiedTime
+              ? { driveFileId: item.driveFileId, modifiedTime: item.modifiedTime }
+              : { driveFileId: item.driveFileId }
+          );
+        } else if (item.projectFolderId) {
+          entriesToHide.push(
+            item.modifiedTime
+              ? { driveFileId: item.projectFolderId, modifiedTime: item.modifiedTime }
+              : { driveFileId: item.projectFolderId }
+          );
+        }
+      }
+
+      if (entriesToHide.length > 0) {
+        const nextHidden = mergeHiddenQueueEntries(hiddenEntriesRef.current, entriesToHide);
+        hiddenEntriesRef.current = nextHidden;
+        setHiddenEntries(nextHidden);
+        saveHiddenQueueEntries(nextHidden);
+      }
+
+      setItems((prev) => prev.filter((item) => !idSet.has(item.id)));
+      setSelectedForCombine((prev) => prev.filter((id) => !idSet.has(id)));
+
+      try {
+        const persisted = loadPersistedGalleryItems();
+        const filteredPersisted = persisted.filter((item) => !idSet.has(item.id));
+        window.localStorage.setItem(GALLERY_ITEMS_STORAGE_KEY, JSON.stringify(filteredPersisted));
+      } catch {
+        // Ignore storage quota errors
+      }
+
+      void Promise.allSettled(
+        Array.from(idSet).map((id) => deleteEditedVideoBlob(id))
+      ).then(() => refreshCacheStats());
+    },
+    [refreshCacheStats]
+  );
+
+  const unhideAll = useCallback(() => {
+    hiddenEntriesRef.current = [];
+    setHiddenEntries([]);
+    saveHiddenQueueEntries([]);
+  }, []);
 
   const handleRemoveQueueItem = useCallback(
     (itemId: string) => {
@@ -1344,6 +1543,8 @@ export function useVideoQueue({
     handleToggleAutoWatch,
     handleAddLocalFiles,
     handleLoadDemo,
+    removeItems,
+    unhideAll,
     handleRemoveQueueItem,
     handleClearPending,
     handleToggleSelectForCombine,

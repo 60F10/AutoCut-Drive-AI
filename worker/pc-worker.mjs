@@ -912,7 +912,7 @@ async function processRenderJob({
   }
 }
 
-async function scanAndProcessPending({
+export async function scanAndProcessPending({
   jobsDir,
   outputDir,
   driveDir,

@@ -1082,3 +1082,203 @@ export async function deleteDriveSubtitleStyle(
   logInfo('Drive', 'Perfil de subtítulos eliminado de Drive');
 }
 
+export const PC_JOBS_ARCHIVE_SUBFOLDER = '_archivo';
+export const PC_JOBS_COMMANDS_SUBFOLDER = '_commands';
+export type PwaPcCleanupScope = 'jobs_terminados' | 'temp_pc';
+
+const ARCHIVABLE_JOB_FILENAME_PATTERN = /^(job|analyze)_.*\.json$/i;
+const ALLOWED_PWA_CLEANUP_SCOPES = new Set<string>(['jobs_terminados', 'temp_pc']);
+const ARCHIVE_BATCH_SIZE = 5;
+
+/**
+ * Creates or reuses `_archivo` inside `_AutoCut_Jobs` and returns its Drive folder ID.
+ */
+export async function ensureJobsArchiveFolder(
+  rootFolderId: string,
+  token: string
+): Promise<string> {
+  const jobsFolderId = await ensureDriveSubfolder(rootFolderId, PC_JOBS_SUBFOLDER, token);
+  return ensureDriveSubfolder(jobsFolderId, PC_JOBS_ARCHIVE_SUBFOLDER, token);
+}
+
+/**
+ * Moves job/analyze manifest JSON files from `_AutoCut_Jobs` into `_AutoCut_Jobs/_archivo`
+ * in parallel batches of 5. Throws `DriveAuthExpiredError` on HTTP 401; any other failure
+ * or disallowed file (wrong filename or outside `_AutoCut_Jobs`) is counted as failed.
+ */
+export async function archiveJobFiles(
+  rootFolderId: string,
+  fileIds: string[],
+  token: string
+): Promise<{ archivados: number; fallidos: number }> {
+  if (!Array.isArray(fileIds) || fileIds.length === 0) {
+    return { archivados: 0, fallidos: 0 };
+  }
+
+  const t0 = performance.now();
+  const jobsFolderId = await ensureDriveSubfolder(rootFolderId, PC_JOBS_SUBFOLDER, token);
+  const archiveFolderId = await ensureDriveSubfolder(
+    jobsFolderId,
+    PC_JOBS_ARCHIVE_SUBFOLDER,
+    token
+  );
+
+  const archiveSingleFile = async (fileId: string): Promise<void> => {
+    if (typeof fileId !== 'string' || !fileId.trim()) {
+      throw new Error('ID de archivo inválido para archivar.');
+    }
+
+    const metaUrl = `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?fields=id,name,parents`;
+    const metaRes = await fetch(metaUrl, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    await assertDriveOk(metaRes, 'Verificar manifiesto antes de archivar');
+
+    const meta = (await metaRes.json()) as {
+      id?: string;
+      name?: string;
+      parents?: string[];
+    };
+
+    if (typeof meta?.name !== 'string' || !ARCHIVABLE_JOB_FILENAME_PATTERN.test(meta.name)) {
+      throw new Error('Archivo rechazado: solo se archivan manifiestos job_*.json o analyze_*.json.');
+    }
+
+    if (
+      meta.parents !== undefined &&
+      (!Array.isArray(meta.parents) || !meta.parents.includes(jobsFolderId))
+    ) {
+      throw new Error('Archivo rechazado: no pertenece directamente a _AutoCut_Jobs.');
+    }
+
+    const patchUrl =
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}` +
+      `?addParents=${encodeURIComponent(archiveFolderId)}` +
+      `&removeParents=${encodeURIComponent(jobsFolderId)}` +
+      '&fields=id';
+
+    const patchRes = await fetch(patchUrl, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    await assertDriveOk(patchRes, 'Mover manifiesto a _archivo');
+  };
+
+  let archivados = 0;
+  let fallidos = 0;
+
+  for (let i = 0; i < fileIds.length; i += ARCHIVE_BATCH_SIZE) {
+    const batch = fileIds.slice(i, i + ARCHIVE_BATCH_SIZE);
+    const results = await Promise.allSettled(batch.map((id) => archiveSingleFile(id)));
+
+    for (const result of results) {
+      if (result.status === 'rejected' && result.reason instanceof DriveAuthExpiredError) {
+        throw result.reason;
+      }
+    }
+
+    for (const result of results) {
+      if (result.status === 'fulfilled') {
+        archivados += 1;
+      } else {
+        fallidos += 1;
+      }
+    }
+  }
+
+  logInfo('Drive', 'Archivado de manifiestos completado', {
+    archivados,
+    fallidos,
+    ms: Math.round(performance.now() - t0),
+  });
+
+  return { archivados, fallidos };
+}
+
+/**
+ * Ensures `_AutoCut_Jobs/_commands` exists and uploads `cleanup_<timestamp>.json`
+ * for the PC worker (`worker/cleanup.mjs`). Only allows `jobs_terminados` and `temp_pc`.
+ */
+export async function requestPcCleanup(
+  rootFolderId: string,
+  scopes: Array<'jobs_terminados' | 'temp_pc'>,
+  token: string
+): Promise<string> {
+  if (!Array.isArray(scopes) || scopes.length === 0) {
+    throw new Error('Debes indicar al menos un ámbito de limpieza permitido (jobs_terminados o temp_pc).');
+  }
+
+  const normalizedScopes: PwaPcCleanupScope[] = [];
+  const seen = new Set<string>();
+  for (const scope of scopes) {
+    if (typeof scope !== 'string' || !ALLOWED_PWA_CLEANUP_SCOPES.has(scope)) {
+      throw new Error(`Ámbito de limpieza no permitido desde la PWA: ${String(scope)}`);
+    }
+    if (!seen.has(scope)) {
+      seen.add(scope);
+      normalizedScopes.push(scope as PwaPcCleanupScope);
+    }
+  }
+
+  const t0 = performance.now();
+  const jobsFolderId = await ensureDriveSubfolder(rootFolderId, PC_JOBS_SUBFOLDER, token);
+  const commandsFolderId = await ensureDriveSubfolder(
+    jobsFolderId,
+    PC_JOBS_COMMANDS_SUBFOLDER,
+    token
+  );
+
+  const timestamp = Date.now();
+  const fileName = `cleanup_${timestamp}.json`;
+  const payload = {
+    status: 'pending' as const,
+    scopes: normalizedScopes,
+    createdAt: new Date(timestamp).toISOString(),
+  };
+
+  const boundary = `autocut_cleanup_${timestamp}`;
+  const metadata = {
+    name: fileName,
+    parents: [commandsFolderId],
+    mimeType: 'application/json',
+  };
+  const jsonContent = JSON.stringify(payload, null, 2);
+
+  const multipartBody =
+    `--${boundary}\r\n` +
+    'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+    `${jsonContent}\r\n` +
+    `--${boundary}--`;
+
+  const url = `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': `multipart/related; boundary=${boundary}`,
+    },
+    body: multipartBody,
+  });
+
+  await assertDriveOk(res, 'Subir comando de limpieza PC');
+  const created = (await res.json()) as { id?: string; name?: string };
+  if (!created?.id) {
+    throw new Error('Google Drive no devolvió el ID del comando de limpieza.');
+  }
+
+  logInfo('PC', 'Comando de limpieza enviado a _AutoCut_Jobs/_commands', {
+    scopes: normalizedScopes.join(','),
+    ms: Math.round(performance.now() - t0),
+  });
+
+  return created.id;
+}
+
+

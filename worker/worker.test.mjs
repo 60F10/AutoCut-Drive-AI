@@ -32,6 +32,7 @@ import {
   formatSafePcLog,
   parseCliArgs,
   resolveSourceFilePath,
+  scanAndProcessPending,
   shouldPcWorkerClaimJob,
   writeWorkerHeartbeat,
 } from './pc-worker.mjs';
@@ -3835,6 +3836,71 @@ test('UTF-8 en Python sin PYTHONUTF8: transcribe.py y prepare_images.py escriben
   assert.equal(parsed.custom, 'ok');
   assert.equal(parsed.word, 'Batán');
 });
+
+test("pc-worker: un job_*.json dentro de '_AutoCut_Jobs/_archivo' no lo reclama el worker del PC", async () => {
+  const driveDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autocut-archive-ignore-'));
+  try {
+    const jobsDir = path.join(driveDir, '_AutoCut_Jobs');
+    const archiveDir = path.join(jobsDir, '_archivo');
+    const outputDir = path.join(driveDir, '_AutoCut_Output');
+    await fs.mkdir(archiveDir, { recursive: true });
+    await fs.mkdir(outputDir, { recursive: true });
+
+    const archivedRenderManifest = {
+      jobId: 'archived_render_001',
+      kind: 'render',
+      target: 'pc',
+      status: 'pending',
+      createdAt: '2026-12-08T10:00:00.000Z',
+      sourceFiles: [{ name: 'clip.mp4', driveFileId: 'drv_clip_1' }],
+      cuts: [{ clipIndex: 0, start: 0, end: 3 }],
+      options: { quality: '1080p', framing: 'center_crop' },
+    };
+    const archivedAnalyzeManifest = {
+      jobId: 'archived_analyze_001',
+      kind: 'analyze',
+      target: 'pc',
+      status: 'pending',
+      createdAt: '2026-12-08T10:00:01.000Z',
+      sourceFiles: [{ name: 'clip.mp4', driveFileId: 'drv_clip_1' }],
+      options: { whisperModel: 'medium' },
+    };
+
+    const archivedJobPath = path.join(archiveDir, 'job_archived_render_001.json');
+    const archivedAnalyzePath = path.join(archiveDir, 'analyze_archived_analyze_001.json');
+    await fs.writeFile(archivedJobPath, JSON.stringify(archivedRenderManifest, null, 2), 'utf8');
+    await fs.writeFile(archivedAnalyzePath, JSON.stringify(archivedAnalyzeManifest, null, 2), 'utf8');
+
+    let busyCalls = 0;
+    const processedCount = await scanAndProcessPending({
+      jobsDir,
+      outputDir,
+      driveDir,
+      ffmpegBin: 'ffmpeg',
+      pythonBin: 'python3',
+      encoder: { codec: 'libx264' },
+      zscaleAvailable: false,
+      defaultWhisperModel: 'medium',
+      whisperDeviceState: { current: 'cpu', requested: 'cpu' },
+      setBusyState: async () => {
+        busyCalls += 1;
+      },
+    });
+
+    assert.equal(processedCount, 0, 'El worker no debe reclamar jobs dentro de _archivo');
+    assert.equal(busyCalls, 0, 'No debe marcar busy cuando solo hay jobs en _archivo');
+
+    const savedRender = JSON.parse(await fs.readFile(archivedJobPath, 'utf8'));
+    const savedAnalyze = JSON.parse(await fs.readFile(archivedAnalyzePath, 'utf8'));
+    assert.equal(savedRender.status, 'pending');
+    assert.equal(savedRender.claimedBy, undefined);
+    assert.equal(savedAnalyze.status, 'pending');
+    assert.equal(savedAnalyze.claimedBy, undefined);
+  } finally {
+    await fs.rm(driveDir, { recursive: true, force: true });
+  }
+});
+
 
 
 
